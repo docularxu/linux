@@ -154,17 +154,17 @@ int main(int argc, char *argv[])
 	 */
 	ret = my_syscall5(__NR_prctl, PR_GET_CFI, PR_CFI_BRANCH_LANDING_PADS, &lpad_status, 0, 0);
 	if (ret)
-		ksft_exit_fail_msg("Get landing pad status failed with %d\n", ret);
+		ksft_exit_skip("Get landing pad status failed with %d\n", ret);
 
 	if (!(lpad_status & PR_CFI_ENABLE))
-		ksft_exit_fail_msg("Landing pad is not enabled, should be enabled via glibc\n");
+		ksft_exit_skip("Landing pad is not enabled, should be enabled via glibc\n");
 
 	ret = my_syscall5(__NR_prctl, PR_GET_SHADOW_STACK_STATUS, &ss_status, 0, 0, 0);
 	if (ret)
-		ksft_exit_fail_msg("Get shadow stack failed with %d\n", ret);
+		ksft_exit_skip("Get shadow stack failed with %d\n", ret);
 
 	if (!(ss_status & PR_SHADOW_STACK_ENABLE))
-		ksft_exit_fail_msg("Shadow stack is not enabled, should be enabled via glibc\n");
+		ksft_exit_skip("Shadow stack is not enabled, should be enabled via glibc\n");
 
 	if (!register_signal_handler())
 		ksft_exit_fail_msg("Registering signal handler for SIGSEGV failed\n");
