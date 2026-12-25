@@ -16,10 +16,13 @@
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem_atomic_helper.h>
+#include <drm/drm_panic.h>
+#include <drm/drm_panic_helper.h>
 
 #include <linux/soc/qcom/ubwc.h>
 
 #include "msm_drv.h"
+#include "msm_gem.h"
 #include "dpu_kms.h"
 #include "dpu_hw_sspp.h"
 #include "dpu_hw_util.h"
@@ -643,6 +646,52 @@ static void _dpu_plane_color_fill(struct dpu_plane *pdpu,
 	}
 }
 
+static void dpu_plane_prepare_panic_vaddr(struct drm_plane *plane,
+					  struct drm_plane_state *new_state)
+{
+	struct dpu_plane_state *pstate = to_dpu_plane_state(new_state);
+	struct drm_framebuffer *fb = new_state->fb;
+	struct drm_gem_object *obj;
+	void *vaddr;
+
+	if (!IS_ENABLED(CONFIG_DRM_PANIC))
+		return;
+
+	if (plane->type != DRM_PLANE_TYPE_PRIMARY || !new_state->visible ||
+	    pstate->needs_dirtyfb || new_state->rotation != DRM_MODE_ROTATE_0)
+		return;
+
+	if (fb->modifier != DRM_FORMAT_MOD_LINEAR ||
+	    fb->format->num_planes != 1 || fb->format->is_yuv ||
+	    !fb->format->cpp[0] || !fb->obj[0])
+		return;
+
+	obj = fb->obj[0];
+	if (drm_gem_is_imported(obj) ||
+	    (to_msm_bo(obj)->flags & MSM_BO_CACHE_MASK) != MSM_BO_WC)
+		return;
+
+	/*
+	 * Hold a vmap_count reference on the scanout BO for the lifetime of
+	 * this plane state so get_scanout_buffer() can dereference panic_vaddr
+	 * locklessly without racing the GEM shrinker or vunmap(). Failure here
+	 * is non-fatal: normal display continues without panic output.
+	 */
+	vaddr = msm_gem_get_vaddr(obj);
+	if (!IS_ERR(vaddr))
+		pstate->panic_vaddr = vaddr;
+}
+
+static void dpu_plane_cleanup_panic_vaddr(struct drm_plane_state *old_state)
+{
+	struct dpu_plane_state *old_pstate = to_dpu_plane_state(old_state);
+
+	if (old_pstate->panic_vaddr) {
+		msm_gem_put_vaddr(old_state->fb->obj[0]);
+		old_pstate->panic_vaddr = NULL;
+	}
+}
+
 static int dpu_plane_prepare_fb(struct drm_plane *plane,
 		struct drm_plane_state *new_state)
 {
@@ -669,6 +718,8 @@ static int dpu_plane_prepare_fb(struct drm_plane *plane,
 		return ret;
 	}
 
+	dpu_plane_prepare_panic_vaddr(plane, new_state);
+
 	return 0;
 }
 
@@ -685,6 +736,7 @@ static void dpu_plane_cleanup_fb(struct drm_plane *plane,
 
 	DPU_DEBUG_PLANE(pdpu, "FB[%u]\n", old_state->fb->base.id);
 
+	dpu_plane_cleanup_panic_vaddr(old_state);
 	msm_framebuffer_cleanup(old_state->fb, old_pstate->needs_dirtyfb);
 }
 
@@ -1672,6 +1724,7 @@ dpu_plane_duplicate_state(struct drm_plane *plane)
 	DPU_DEBUG_PLANE(pdpu, "\n");
 
 	pstate->pending = false;
+	pstate->panic_vaddr = NULL;
 
 	__drm_atomic_helper_plane_duplicate_state(plane, &pstate->base);
 
@@ -1795,6 +1848,74 @@ static bool dpu_plane_format_mod_supported(struct drm_plane *plane,
 	return false;
 }
 
+static int dpu_plane_get_scanout_buffer(struct drm_plane *plane,
+					struct drm_scanout_buffer *sb)
+{
+	struct drm_plane_state *plane_state = plane->state;
+	struct dpu_plane_state *pstate;
+	struct dpu_crtc *dpu_crtc;
+	struct drm_framebuffer *fb;
+	struct drm_rect src;
+	unsigned int width, height;
+	u64 offset, span;
+
+	if (!plane_state || !plane_state->fb || !plane_state->crtc ||
+	    !plane_state->visible)
+		return -ENODEV;
+
+	dpu_crtc = to_dpu_crtc(plane_state->crtc);
+	if (!READ_ONCE(dpu_crtc->enabled))
+		return -ENODEV;
+
+	pstate = to_dpu_plane_state(plane_state);
+	if (pstate->needs_dirtyfb || !pstate->panic_vaddr)
+		return -EOPNOTSUPP;
+
+	if (plane_state->rotation != DRM_MODE_ROTATE_0)
+		return -EOPNOTSUPP;
+
+	fb = plane_state->fb;
+	if (fb->modifier != DRM_FORMAT_MOD_LINEAR)
+		return -EOPNOTSUPP;
+
+	if (fb->format->num_planes != 1 || fb->format->is_yuv ||
+	    !fb->format->cpp[0] || !fb->obj[0])
+		return -EOPNOTSUPP;
+
+	drm_rect_fp_to_int(&src, &plane_state->src);
+	if (src.x1 < 0 || src.y1 < 0 || src.x2 <= src.x1 || src.y2 <= src.y1 ||
+	    src.x2 > fb->width || src.y2 > fb->height)
+		return -EOPNOTSUPP;
+
+	width = drm_rect_width(&src);
+	height = drm_rect_height(&src);
+
+	offset = (u64)fb->offsets[0] +
+		 (u64)src.y1 * fb->pitches[0] +
+		 (u64)src.x1 * fb->format->cpp[0];
+	span = (u64)(height - 1) * fb->pitches[0] +
+	       (u64)width * fb->format->cpp[0];
+	if (offset > fb->obj[0]->size || span > fb->obj[0]->size - offset)
+		return -EOPNOTSUPP;
+
+	iosys_map_set_vaddr(&sb->map[0], (u8 *)pstate->panic_vaddr + offset);
+	sb->format = fb->format;
+	sb->width = width;
+	sb->height = height;
+	sb->pitch[0] = fb->pitches[0];
+
+	return 0;
+}
+
+static void dpu_plane_panic_flush(struct drm_plane *plane)
+{
+	/*
+	 * Ensure write-combining CPU writes to the linear scanout buffer are
+	 * drained to DRAM so continuous video-mode DPU scanout observes them.
+	 */
+	wmb();
+}
+
 static const struct drm_plane_funcs dpu_plane_funcs = {
 		.update_plane = drm_atomic_helper_update_plane,
 		.disable_plane = drm_atomic_helper_disable_plane,
@@ -1803,6 +1924,7 @@ static const struct drm_plane_funcs dpu_plane_funcs = {
 		.atomic_destroy_state = dpu_plane_destroy_state,
 		.atomic_print_state = dpu_plane_atomic_print_state,
 		.format_mod_supported = dpu_plane_format_mod_supported,
+		DRM_PANIC_PLANE_FUNCS,
 };
 
 static const struct drm_plane_helper_funcs dpu_plane_helper_funcs = {
@@ -1810,6 +1932,8 @@ static const struct drm_plane_helper_funcs dpu_plane_helper_funcs = {
 		.cleanup_fb = dpu_plane_cleanup_fb,
 		.atomic_check = dpu_plane_atomic_check,
 		.atomic_update = dpu_plane_atomic_update,
+		.get_scanout_buffer = dpu_plane_get_scanout_buffer,
+		.panic_flush = dpu_plane_panic_flush,
 };
 
 static const struct drm_plane_helper_funcs dpu_plane_virtual_helper_funcs = {
@@ -1817,6 +1941,8 @@ static const struct drm_plane_helper_funcs dpu_plane_virtual_helper_funcs = {
 	.cleanup_fb = dpu_plane_cleanup_fb,
 	.atomic_check = dpu_plane_atomic_check,
 	.atomic_update = dpu_plane_atomic_update,
+	.get_scanout_buffer = dpu_plane_get_scanout_buffer,
+	.panic_flush = dpu_plane_panic_flush,
 };
 
 /* initialize plane */
