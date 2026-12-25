@@ -56,6 +56,7 @@ struct msm_dp_display_private {
 
 	struct mutex plugged_lock;
 	bool plugged;
+	bool sink_handled;
 
 	struct drm_device *drm_dev;
 
@@ -418,20 +419,29 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 
 	guard(mutex)(&dp->plugged_lock);
 
-	if (dp->plugged)
+	if (dp->sink_handled)
 		return 0;
 
-	ret = pm_runtime_resume_and_get(&pdev->dev);
-	if (ret) {
-		DRM_ERROR("failed to pm_runtime_resume\n");
-		return ret;
+	/*
+	 * msm_dp_bridge_detect() also sets plugged, keeping the controller
+	 * powered once it finds a sink. If it ran before the first HPD plug
+	 * event, the PM reference and the PHY are already up, but the sink's
+	 * DPCD and EDID have not been read yet, so do only that.
+	 */
+	if (!dp->plugged) {
+		ret = pm_runtime_resume_and_get(&pdev->dev);
+		if (ret) {
+			DRM_ERROR("failed to pm_runtime_resume\n");
+			return ret;
+		}
+
+		msm_dp_aux_enable_xfers(dp->aux, true);
+
+		msm_dp_display_host_phy_init(dp);
 	}
 
-	msm_dp_aux_enable_xfers(dp->aux, true);
-
-	msm_dp_display_host_phy_init(dp);
-
 	ret = msm_dp_display_process_hpd_high(dp);
+	dp->sink_handled = !ret;
 
 	drm_dbg_dp(dp->drm_dev, "After, type=%d sink_count=%d\n",
 			dp->msm_dp_display.connector_type,
@@ -462,6 +472,7 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp)
 
 	guard(mutex)(&dp->plugged_lock);
 
+	dp->sink_handled = false;
 	dp->panel->video_test = false;
 
 	/*
@@ -1030,6 +1041,9 @@ end:
 	 * lose the state.
 	 */
 	if (!priv->plugged) {
+		/* the sink has to be read again once it is back */
+		priv->sink_handled = false;
+
 		if (phy_deinit) {
 			msm_dp_aux_enable_xfers(priv->aux, false);
 			msm_dp_display_host_phy_exit(priv);
