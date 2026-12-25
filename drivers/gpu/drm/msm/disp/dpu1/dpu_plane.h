@@ -29,6 +29,8 @@
  * @needs_dirtyfb: whether attached CRTC needs pixel data explicitly flushed
  * @panic_vaddr: kernel virtual address owned for drm_panic scanout access
  * @panic_linear_fmt: linear msm_format used when disabling UBWC in panic_flush
+ * @panic_seq: monotonic sequence number tracking whether this state is latched in HW
+ * @panic_qos_cfg: precomputed linear QoS LUT configuration per pipe for UBWC panic flush
  * @layout:     framebuffer memory layout
  */
 struct dpu_plane_state {
@@ -45,6 +47,8 @@ struct dpu_plane_state {
 	bool needs_dirtyfb;
 	void *panic_vaddr;
 	const struct msm_format *panic_linear_fmt;
+	u64 panic_seq;
+	struct dpu_hw_qos_cfg panic_qos_cfg[PIPES_PER_PLANE];
 
 	struct dpu_hw_fmt_layout layout;
 };

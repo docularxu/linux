@@ -524,9 +524,12 @@ static void dpu_kms_wait_for_commit_done(struct msm_kms *kms,
 		 */
 		trace_dpu_kms_wait_for_commit_done(DRMID(crtc));
 		ret = dpu_encoder_wait_for_commit_done(encoder);
-		if (ret && ret != -EWOULDBLOCK) {
-			DPU_ERROR("wait for commit done returned %d\n", ret);
-			break;
+		if (ret) {
+			dpu_crtc_panic_invalidate_kickoff(crtc);
+			if (ret != -EWOULDBLOCK) {
+				DPU_ERROR("wait for commit done returned %d\n", ret);
+				break;
+			}
 		}
 	}
 }

@@ -153,8 +153,13 @@ struct dpu_crtc_frame_event {
  * @cur_perf      : current performance committed to clock/bandwidth driver
  * @crc_source    : CRC source
  * @panic_lock    : raw spinlock serializing panic MMIO flush against CRTC enable/disable
+ *                  and atomic commit transitions
  * @panic_num_ctls: number of active CTLs available for panic SSPP flush
  * @panic_ctls    : active CTL pointers for panic SSPP flush
+ * @panic_commit_busy : true while an atomic commit is programming/flushing hardware
+ * @panic_kickoff_ok  : true when the active commit kicked off and has not failed wait_flush
+ * @panic_staged_seq  : primary plane panic_seq programmed in the current/last commit
+ * @panic_latched_seq : primary plane panic_seq confirmed latched by wait_flush
  */
 struct dpu_crtc {
 	struct drm_crtc base;
@@ -171,6 +176,10 @@ struct dpu_crtc {
 	raw_spinlock_t panic_lock;
 	u32 panic_num_ctls;
 	struct dpu_hw_ctl *panic_ctls[CRTC_DUAL_MIXERS];
+	bool panic_commit_busy;
+	bool panic_kickoff_ok;
+	u64 panic_staged_seq;
+	u64 panic_latched_seq;
 
 	struct list_head feature_list;
 	struct list_head active_list;
@@ -254,6 +263,8 @@ int dpu_crtc_vblank(struct drm_crtc *crtc, bool en);
 void dpu_crtc_vblank_callback(struct drm_crtc *crtc);
 
 void dpu_crtc_commit_kickoff(struct drm_crtc *crtc);
+
+void dpu_crtc_panic_invalidate_kickoff(struct drm_crtc *crtc);
 
 void dpu_crtc_complete_commit(struct drm_crtc *crtc);
 

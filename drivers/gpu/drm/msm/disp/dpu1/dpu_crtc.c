@@ -747,13 +747,32 @@ void dpu_crtc_frame_event_cb(struct drm_crtc *crtc, u32 event)
 	kthread_queue_work(priv->kms->event_thread[crtc_id].worker, &fevent->work);
 }
 
+void dpu_crtc_panic_invalidate_kickoff(struct drm_crtc *crtc)
+{
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
+	dpu_crtc->panic_kickoff_ok = false;
+	raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
+}
+
 /**
  * dpu_crtc_complete_commit - callback signalling completion of current commit
  * @crtc: Pointer to drm crtc object
  */
 void dpu_crtc_complete_commit(struct drm_crtc *crtc)
 {
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+	unsigned long flags;
+
 	trace_dpu_crtc_complete_commit(DRMID(crtc));
+	raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
+	if (dpu_crtc->enabled && dpu_crtc->panic_kickoff_ok)
+		dpu_crtc->panic_latched_seq = dpu_crtc->panic_staged_seq;
+	dpu_crtc->panic_kickoff_ok = false;
+	dpu_crtc->panic_commit_busy = false;
+	raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
 	dpu_core_perf_crtc_update(crtc, 0);
 	_dpu_crtc_complete_flip(crtc);
 }
@@ -901,14 +920,21 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
 static void dpu_crtc_atomic_begin(struct drm_crtc *crtc,
 		struct drm_atomic_commit *state)
 {
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
 	struct drm_encoder *encoder;
+	unsigned long flags;
 
 	if (!crtc->state->enable) {
 		DRM_DEBUG_ATOMIC("crtc%d -> enable %d, skip atomic_begin\n",
 				crtc->base.id, crtc->state->enable);
 		return;
 	}
+
+	raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
+	dpu_crtc->panic_commit_busy = true;
+	dpu_crtc->panic_kickoff_ok = false;
+	raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
 
 	DRM_DEBUG_ATOMIC("crtc%d\n", crtc->base.id);
 
@@ -1132,6 +1158,7 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
 	struct dpu_kms *dpu_kms = _dpu_crtc_get_kms(crtc);
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
+	unsigned long flags;
 
 	/*
 	 * If no mixers has been allocated in dpu_crtc_atomic_check(),
@@ -1175,6 +1202,10 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 	}
 
 	dpu_crtc->play_count++;
+
+	raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
+	dpu_crtc->panic_kickoff_ok = true;
+	raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
 
 	reinit_completion(&dpu_crtc->frame_done_comp);
 
@@ -1285,6 +1316,10 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 	raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
 	WRITE_ONCE(dpu_crtc->enabled, false);
 	WRITE_ONCE(dpu_crtc->panic_num_ctls, 0);
+	dpu_crtc->panic_commit_busy = false;
+	dpu_crtc->panic_kickoff_ok = false;
+	dpu_crtc->panic_staged_seq = 0;
+	dpu_crtc->panic_latched_seq = 0;
 	raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
 
 	if (atomic_read(&dpu_crtc->frame_pending)) {
@@ -1319,10 +1354,11 @@ static void dpu_crtc_enable(struct drm_crtc *crtc,
 	bool request_bandwidth = false;
 	struct drm_crtc_state *old_crtc_state;
 	unsigned long flags;
+	int ret;
 
 	old_crtc_state = drm_atomic_get_old_crtc_state(state, crtc);
 
-	pm_runtime_get_sync(crtc->dev->dev);
+	ret = pm_runtime_get_sync(crtc->dev->dev);
 
 	DRM_DEBUG_KMS("crtc%d\n", crtc->base.id);
 
@@ -1340,7 +1376,10 @@ static void dpu_crtc_enable(struct drm_crtc *crtc,
 
 	trace_dpu_crtc_enable(DRMID(crtc), true, dpu_crtc);
 	raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
-	dpu_crtc_update_panic_ctls_locked(dpu_crtc, to_dpu_crtc_state(crtc->state));
+	if (ret >= 0)
+		dpu_crtc_update_panic_ctls_locked(dpu_crtc, to_dpu_crtc_state(crtc->state));
+	else
+		WRITE_ONCE(dpu_crtc->panic_num_ctls, 0);
 	WRITE_ONCE(dpu_crtc->enabled, true);
 	raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
 

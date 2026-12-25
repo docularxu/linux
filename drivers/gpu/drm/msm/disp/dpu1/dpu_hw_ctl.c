@@ -244,7 +244,8 @@ void dpu_hw_ctl_panic_flush_sspps(struct dpu_hw_ctl *ctx,
 		flush_mask |= dpu_hw_ctl_get_sspp_flush_bit(sspps[i]);
 
 	if (flush_mask)
-		writel(flush_mask, ctx->hw.blk_addr + CTL_FLUSH);
+		writel(readl(ctx->hw.blk_addr + CTL_FLUSH) | flush_mask,
+		       ctx->hw.blk_addr + CTL_FLUSH);
 }
 
 static void dpu_hw_ctl_update_pending_flush_mixer(struct dpu_hw_ctl *ctx,
