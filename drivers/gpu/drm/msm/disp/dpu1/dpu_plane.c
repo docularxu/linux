@@ -28,6 +28,7 @@
 #include "dpu_hw_util.h"
 #include "dpu_trace.h"
 #include "dpu_crtc.h"
+#include "dpu_encoder.h"
 #include "dpu_vbif.h"
 #include "dpu_plane.h"
 
@@ -702,6 +703,31 @@ static bool dpu_plane_has_panic_pipes(const struct dpu_plane_state *pstate)
 	return active > 0;
 }
 
+static bool dpu_plane_crtc_has_video_encoder(const struct drm_plane_state *new_state)
+{
+	struct drm_crtc_state *crtc_state;
+	struct drm_encoder *encoder;
+
+	if (!new_state->crtc)
+		return false;
+
+	crtc_state = new_state->state ?
+		drm_atomic_get_new_crtc_state(new_state->state, new_state->crtc) :
+		NULL;
+	if (!crtc_state)
+		crtc_state = new_state->crtc->state;
+	if (!crtc_state || crtc_state->self_refresh_active)
+		return false;
+
+	drm_for_each_encoder_mask(encoder, new_state->crtc->dev,
+				  crtc_state->encoder_mask) {
+		if (dpu_encoder_get_intf_mode(encoder) == INTF_MODE_VIDEO)
+			return true;
+	}
+
+	return false;
+}
+
 static void dpu_plane_prepare_panic_vaddr(struct drm_plane *plane,
 					  struct drm_plane_state *new_state)
 {
@@ -716,7 +742,8 @@ static void dpu_plane_prepare_panic_vaddr(struct drm_plane *plane,
 		return;
 
 	if (plane->type != DRM_PLANE_TYPE_PRIMARY || !new_state->visible ||
-	    pstate->needs_dirtyfb || new_state->rotation != DRM_MODE_ROTATE_0)
+	    pstate->needs_dirtyfb || new_state->rotation != DRM_MODE_ROTATE_0 ||
+	    !dpu_plane_crtc_has_video_encoder(new_state))
 		return;
 
 	if (fb->format->num_planes != 1 || fb->format->is_yuv ||
@@ -724,9 +751,7 @@ static void dpu_plane_prepare_panic_vaddr(struct drm_plane *plane,
 		return;
 
 	if (fb->modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED) {
-		if (!new_state->crtc ||
-		    dpu_crtc_get_client_type(new_state->crtc) == NRT_CLIENT ||
-		    !pstate->layout.plane_size[2] ||
+		if (!pstate->layout.plane_size[2] ||
 		    !dpu_plane_has_panic_pipes(pstate))
 			return;
 
