@@ -247,6 +247,17 @@ static int _dpu_plane_calc_fill_level(struct drm_plane *plane,
 	return total_fl;
 }
 
+/**
+ * dpu_plane_calc_qos_lut - compute QoS LUT configuration for a pipe
+ * @plane:		Pointer to drm plane
+ * @pipe:		Pointer to software pipe
+ * @fmt:		Pointer to source buffer format
+ * @pipe_cfg:		Pointer to pipe configuration
+ * @is_rt_pipe:		Whether the pipe feeds a real-time CRTC
+ * @cfg:		Output QoS configuration
+ * @out_total_fl:	Optional output for computed fill level
+ * @out_lut_usage:	Optional output for selected LUT usage mode
+ */
 static void dpu_plane_calc_qos_lut(struct drm_plane *plane,
 				   struct dpu_sw_pipe *pipe,
 				   const struct msm_format *fmt,
@@ -713,7 +724,9 @@ static void dpu_plane_prepare_panic_vaddr(struct drm_plane *plane,
 		return;
 
 	if (fb->modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED) {
-		if (!pstate->layout.plane_size[2] ||
+		if (!new_state->crtc ||
+		    dpu_crtc_get_client_type(new_state->crtc) == NRT_CLIENT ||
+		    !pstate->layout.plane_size[2] ||
 		    !dpu_plane_has_panic_pipes(pstate))
 			return;
 
@@ -1756,8 +1769,6 @@ static void dpu_plane_atomic_update(struct drm_plane *plane,
 				struct drm_atomic_commit *state)
 {
 	struct dpu_plane *pdpu = to_dpu_plane(plane);
-	struct drm_plane_state *old_state = drm_atomic_get_old_plane_state(state,
-									   plane);
 	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state,
 									   plane);
 
@@ -1769,34 +1780,6 @@ static void dpu_plane_atomic_update(struct drm_plane *plane,
 		_dpu_plane_atomic_disable(plane);
 	} else {
 		dpu_plane_sspp_atomic_update(plane, new_state);
-	}
-
-	if (plane->type == DRM_PLANE_TYPE_PRIMARY) {
-		unsigned long flags;
-
-		if (old_state && old_state->crtc &&
-		    old_state->crtc != new_state->crtc) {
-			struct dpu_crtc *old_crtc = to_dpu_crtc(old_state->crtc);
-
-			raw_spin_lock_irqsave(&old_crtc->panic_lock, flags);
-			old_crtc->panic_staged_seq = 0;
-			old_crtc->panic_latched_seq = 0;
-			raw_spin_unlock_irqrestore(&old_crtc->panic_lock, flags);
-		}
-
-		if (new_state->crtc) {
-			struct dpu_crtc *new_crtc = to_dpu_crtc(new_state->crtc);
-
-			raw_spin_lock_irqsave(&new_crtc->panic_lock, flags);
-			if (new_state->visible) {
-				new_crtc->panic_staged_seq =
-					to_dpu_plane_state(new_state)->panic_seq;
-			} else {
-				new_crtc->panic_staged_seq = 0;
-				new_crtc->panic_latched_seq = 0;
-			}
-			raw_spin_unlock_irqrestore(&new_crtc->panic_lock, flags);
-		}
 	}
 }
 
@@ -2070,7 +2053,8 @@ static void dpu_plane_panic_flush(struct drm_plane *plane)
 	dpu_crtc = to_dpu_crtc(plane_state->crtc);
 	lockdep_assert_held(&dpu_crtc->panic_lock);
 
-	if (!dpu_crtc->enabled || dpu_crtc->panic_num_ctls != 1)
+	if (!dpu_crtc->enabled || !dpu_crtc->panic_pm_ok ||
+	    dpu_crtc->panic_num_ctls != 1)
 		return;
 
 	linear_layout.width = fb->width;
@@ -2145,8 +2129,9 @@ static int dpu_plane_display_panic_screen(struct drm_plane *plane,
 	if (!raw_spin_trylock_irqsave(&dpu_crtc->panic_lock, flags))
 		return -EBUSY;
 
-	if (!dpu_crtc->enabled || dpu_crtc->panic_commit_busy ||
-	    dpu_crtc->panic_num_ctls != 1 || !pstate->panic_seq ||
+	if (!dpu_crtc->enabled || !dpu_crtc->panic_pm_ok ||
+	    dpu_crtc->panic_commit_busy || dpu_crtc->panic_num_ctls != 1 ||
+	    !pstate->panic_seq ||
 	    dpu_crtc->panic_latched_seq != pstate->panic_seq) {
 		ret = -EBUSY;
 		goto unlock;

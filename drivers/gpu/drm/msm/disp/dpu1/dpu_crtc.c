@@ -747,6 +747,10 @@ void dpu_crtc_frame_event_cb(struct drm_crtc *crtc, u32 event)
 	kthread_queue_work(priv->kms->event_thread[crtc_id].worker, &fevent->work);
 }
 
+/**
+ * dpu_crtc_panic_invalidate_kickoff - clear pending panic latch eligibility
+ * @crtc: Pointer to drm crtc object
+ */
 void dpu_crtc_panic_invalidate_kickoff(struct drm_crtc *crtc)
 {
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
@@ -768,8 +772,11 @@ void dpu_crtc_complete_commit(struct drm_crtc *crtc)
 
 	trace_dpu_crtc_complete_commit(DRMID(crtc));
 	raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
-	if (dpu_crtc->enabled && dpu_crtc->panic_kickoff_ok)
+	if (dpu_crtc->enabled && dpu_crtc->panic_pm_ok &&
+	    dpu_crtc->panic_kickoff_ok)
 		dpu_crtc->panic_latched_seq = dpu_crtc->panic_staged_seq;
+	else
+		dpu_crtc->panic_latched_seq = 0;
 	dpu_crtc->panic_kickoff_ok = false;
 	dpu_crtc->panic_commit_busy = false;
 	raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
@@ -1033,11 +1040,6 @@ static void dpu_crtc_atomic_flush(struct drm_crtc *crtc,
 	if (unlikely(!cstate->num_mixers))
 		return;
 
-	raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
-	if (dpu_crtc->enabled)
-		dpu_crtc_update_panic_ctls_locked(dpu_crtc, cstate);
-	raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
-
 	/* update performance setting before crtc kickoff */
 	dpu_core_perf_crtc_update(crtc, 1);
 
@@ -1046,10 +1048,33 @@ static void dpu_crtc_atomic_flush(struct drm_crtc *crtc,
 	 *                      required writes/flushing before crtc's "flush
 	 *                      everything" call below.
 	 */
-	drm_atomic_crtc_for_each_plane(plane, crtc) {
-		if (dpu_crtc->smmu_state.transition_error)
-			dpu_plane_set_error(plane, true);
-		dpu_plane_flush(plane);
+	{
+		unsigned int num_primaries = 0;
+		u64 staged_seq = 0;
+
+		drm_atomic_crtc_for_each_plane(plane, crtc) {
+			struct drm_plane_state *pstate =
+				drm_atomic_get_new_plane_state(state, plane) ?:
+				plane->state;
+
+			if (dpu_crtc->smmu_state.transition_error)
+				dpu_plane_set_error(plane, true);
+			dpu_plane_flush(plane);
+
+			if (plane->type == DRM_PLANE_TYPE_PRIMARY && pstate &&
+			    pstate->visible) {
+				staged_seq = (++num_primaries == 1) ?
+					to_dpu_plane_state(pstate)->panic_seq : 0;
+			}
+		}
+
+		raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
+		if (dpu_crtc->enabled && dpu_crtc->panic_pm_ok)
+			dpu_crtc_update_panic_ctls_locked(dpu_crtc, cstate);
+		dpu_crtc->panic_staged_seq = staged_seq;
+		if (!staged_seq)
+			dpu_crtc->panic_latched_seq = 0;
+		raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
 	}
 
 	/* Kickoff will be scheduled by outer layer */
@@ -1316,6 +1341,7 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 	raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
 	WRITE_ONCE(dpu_crtc->enabled, false);
 	WRITE_ONCE(dpu_crtc->panic_num_ctls, 0);
+	dpu_crtc->panic_pm_ok = false;
 	dpu_crtc->panic_commit_busy = false;
 	dpu_crtc->panic_kickoff_ok = false;
 	dpu_crtc->panic_staged_seq = 0;
@@ -1376,7 +1402,8 @@ static void dpu_crtc_enable(struct drm_crtc *crtc,
 
 	trace_dpu_crtc_enable(DRMID(crtc), true, dpu_crtc);
 	raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
-	if (ret >= 0)
+	dpu_crtc->panic_pm_ok = (ret >= 0);
+	if (dpu_crtc->panic_pm_ok)
 		dpu_crtc_update_panic_ctls_locked(dpu_crtc, to_dpu_crtc_state(crtc->state));
 	else
 		WRITE_ONCE(dpu_crtc->panic_num_ctls, 0);

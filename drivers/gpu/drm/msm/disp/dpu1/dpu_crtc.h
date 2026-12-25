@@ -156,8 +156,9 @@ struct dpu_crtc_frame_event {
  *                  and atomic commit transitions
  * @panic_num_ctls: number of active CTLs available for panic SSPP flush
  * @panic_ctls    : active CTL pointers for panic SSPP flush
+ * @panic_pm_ok   : true when runtime PM resume succeeded in dpu_crtc_enable
  * @panic_commit_busy : true while an atomic commit is programming/flushing hardware
- * @panic_kickoff_ok  : true when the active commit kicked off and has not failed wait_flush
+ * @panic_kickoff_ok  : kickoff issued and not yet completed or failed
  * @panic_staged_seq  : primary plane panic_seq programmed in the current/last commit
  * @panic_latched_seq : primary plane panic_seq confirmed latched by wait_flush
  */
@@ -176,6 +177,7 @@ struct dpu_crtc {
 	raw_spinlock_t panic_lock;
 	u32 panic_num_ctls;
 	struct dpu_hw_ctl *panic_ctls[CRTC_DUAL_MIXERS];
+	bool panic_pm_ok;
 	bool panic_commit_busy;
 	bool panic_kickoff_ok;
 	u64 panic_staged_seq;
