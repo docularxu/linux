@@ -358,4 +358,9 @@ struct dpu_hw_ctl *dpu_hw_ctl_init(struct drm_device *dev,
 				   u32 mixer_count,
 				   const struct dpu_lm_cfg *mixer);
 
+u32 dpu_hw_ctl_get_sspp_flush_bit(enum dpu_sspp sspp);
+void dpu_hw_ctl_panic_flush_sspps(struct dpu_hw_ctl *ctx,
+				  const enum dpu_sspp *sspps,
+				  unsigned int num_sspps);
+
 #endif /*_DPU_HW_CTL_H */

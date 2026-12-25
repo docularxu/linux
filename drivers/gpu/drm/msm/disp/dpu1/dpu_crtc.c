@@ -939,6 +939,32 @@ static void dpu_crtc_atomic_begin(struct drm_crtc *crtc,
 	 */
 }
 
+static void dpu_crtc_update_panic_ctls_locked(struct dpu_crtc *dpu_crtc,
+					      const struct dpu_crtc_state *cstate)
+{
+	unsigned int i, j, num_ctls = 0;
+
+	for (i = 0; i < cstate->num_mixers && i < CRTC_DUAL_MIXERS; i++) {
+		struct dpu_hw_ctl *ctl = cstate->mixers[i].lm_ctl;
+		bool dup = false;
+
+		if (!ctl)
+			continue;
+
+		for (j = 0; j < num_ctls; j++) {
+			if (dpu_crtc->panic_ctls[j] == ctl) {
+				dup = true;
+				break;
+			}
+		}
+
+		if (!dup)
+			dpu_crtc->panic_ctls[num_ctls++] = ctl;
+	}
+
+	WRITE_ONCE(dpu_crtc->panic_num_ctls, num_ctls);
+}
+
 static void dpu_crtc_atomic_flush(struct drm_crtc *crtc,
 		struct drm_atomic_commit *state)
 {
@@ -980,6 +1006,11 @@ static void dpu_crtc_atomic_flush(struct drm_crtc *crtc,
 	 */
 	if (unlikely(!cstate->num_mixers))
 		return;
+
+	raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
+	if (dpu_crtc->enabled)
+		dpu_crtc_update_panic_ctls_locked(dpu_crtc, cstate);
+	raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
 
 	/* update performance setting before crtc kickoff */
 	dpu_core_perf_crtc_update(crtc, 1);
@@ -1251,7 +1282,10 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 				atomic_read(&dpu_crtc->frame_pending));
 
 	trace_dpu_crtc_disable(DRMID(crtc), false, dpu_crtc);
-	dpu_crtc->enabled = false;
+	raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
+	WRITE_ONCE(dpu_crtc->enabled, false);
+	WRITE_ONCE(dpu_crtc->panic_num_ctls, 0);
+	raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
 
 	if (atomic_read(&dpu_crtc->frame_pending)) {
 		trace_dpu_crtc_disable_frame_pending(DRMID(crtc),
@@ -1284,6 +1318,7 @@ static void dpu_crtc_enable(struct drm_crtc *crtc,
 	struct drm_encoder *encoder;
 	bool request_bandwidth = false;
 	struct drm_crtc_state *old_crtc_state;
+	unsigned long flags;
 
 	old_crtc_state = drm_atomic_get_old_crtc_state(state, crtc);
 
@@ -1304,7 +1339,10 @@ static void dpu_crtc_enable(struct drm_crtc *crtc,
 		atomic_inc(&_dpu_crtc_get_kms(crtc)->bandwidth_ref);
 
 	trace_dpu_crtc_enable(DRMID(crtc), true, dpu_crtc);
-	dpu_crtc->enabled = true;
+	raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
+	dpu_crtc_update_panic_ctls_locked(dpu_crtc, to_dpu_crtc_state(crtc->state));
+	WRITE_ONCE(dpu_crtc->enabled, true);
+	raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
 
 	if (!old_crtc_state->self_refresh_active) {
 		drm_for_each_encoder_mask(encoder, crtc->dev, crtc->state->encoder_mask)
@@ -1922,6 +1960,7 @@ struct drm_crtc *dpu_crtc_init(struct drm_device *dev, struct drm_plane *plane,
 	crtc->dev = dev;
 
 	spin_lock_init(&dpu_crtc->spin_lock);
+	raw_spin_lock_init(&dpu_crtc->panic_lock);
 	atomic_set(&dpu_crtc->frame_pending, 0);
 
 	init_completion(&dpu_crtc->frame_done_comp);

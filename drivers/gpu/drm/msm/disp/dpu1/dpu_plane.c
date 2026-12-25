@@ -646,11 +646,34 @@ static void _dpu_plane_color_fill(struct dpu_plane *pdpu,
 	}
 }
 
+static bool dpu_plane_has_panic_pipes(const struct dpu_plane_state *pstate)
+{
+	unsigned int i, active = 0;
+
+	for (i = 0; i < PIPES_PER_PLANE; i++) {
+		const struct dpu_sw_pipe *pipe = &pstate->pipe[i];
+
+		if (!drm_rect_width(&pstate->pipe_cfg[i].src_rect))
+			continue;
+
+		if (!pipe->sspp || !pipe->sspp->ops.setup_sourceaddress ||
+		    !pipe->sspp->ops.setup_format ||
+		    !dpu_hw_ctl_get_sspp_flush_bit(pipe->sspp->idx))
+			return false;
+
+		active++;
+	}
+
+	return active > 0;
+}
+
 static void dpu_plane_prepare_panic_vaddr(struct drm_plane *plane,
 					  struct drm_plane_state *new_state)
 {
+	struct dpu_kms *dpu_kms = _dpu_plane_get_kms(plane);
 	struct dpu_plane_state *pstate = to_dpu_plane_state(new_state);
 	struct drm_framebuffer *fb = new_state->fb;
+	const struct msm_format *linear_fmt = NULL;
 	struct drm_gem_object *obj;
 	void *vaddr;
 
@@ -661,10 +684,22 @@ static void dpu_plane_prepare_panic_vaddr(struct drm_plane *plane,
 	    pstate->needs_dirtyfb || new_state->rotation != DRM_MODE_ROTATE_0)
 		return;
 
-	if (fb->modifier != DRM_FORMAT_MOD_LINEAR ||
-	    fb->format->num_planes != 1 || fb->format->is_yuv ||
+	if (fb->format->num_planes != 1 || fb->format->is_yuv ||
 	    !fb->format->cpp[0] || !fb->obj[0])
 		return;
+
+	if (fb->modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED) {
+		if (!pstate->layout.plane_size[2] ||
+		    !dpu_plane_has_panic_pipes(pstate))
+			return;
+
+		linear_fmt = mdp_get_format(&dpu_kms->base, fb->format->format,
+					    DRM_FORMAT_MOD_LINEAR);
+		if (!linear_fmt)
+			return;
+	} else if (fb->modifier != DRM_FORMAT_MOD_LINEAR) {
+		return;
+	}
 
 	obj = fb->obj[0];
 	if (drm_gem_is_imported(obj) ||
@@ -678,8 +713,10 @@ static void dpu_plane_prepare_panic_vaddr(struct drm_plane *plane,
 	 * is non-fatal: normal display continues without panic output.
 	 */
 	vaddr = msm_gem_get_vaddr(obj);
-	if (!IS_ERR(vaddr))
+	if (!IS_ERR(vaddr)) {
 		pstate->panic_vaddr = vaddr;
+		pstate->panic_linear_fmt = linear_fmt;
+	}
 }
 
 static void dpu_plane_cleanup_panic_vaddr(struct drm_plane_state *old_state)
@@ -689,6 +726,7 @@ static void dpu_plane_cleanup_panic_vaddr(struct drm_plane_state *old_state)
 	if (old_pstate->panic_vaddr) {
 		msm_gem_put_vaddr(old_state->fb->obj[0]);
 		old_pstate->panic_vaddr = NULL;
+		old_pstate->panic_linear_fmt = NULL;
 	}
 }
 
@@ -1725,6 +1763,7 @@ dpu_plane_duplicate_state(struct drm_plane *plane)
 
 	pstate->pending = false;
 	pstate->panic_vaddr = NULL;
+	pstate->panic_linear_fmt = NULL;
 
 	__drm_atomic_helper_plane_duplicate_state(plane, &pstate->base);
 
@@ -1857,7 +1896,7 @@ static int dpu_plane_get_scanout_buffer(struct drm_plane *plane,
 	struct drm_framebuffer *fb;
 	struct drm_rect src;
 	unsigned int width, height;
-	u64 offset, span;
+	u64 base_offset, offset, span;
 
 	if (!plane_state || !plane_state->fb || !plane_state->crtc ||
 	    !plane_state->visible)
@@ -1875,12 +1914,30 @@ static int dpu_plane_get_scanout_buffer(struct drm_plane *plane,
 		return -EOPNOTSUPP;
 
 	fb = plane_state->fb;
-	if (fb->modifier != DRM_FORMAT_MOD_LINEAR)
-		return -EOPNOTSUPP;
-
 	if (fb->format->num_planes != 1 || fb->format->is_yuv ||
 	    !fb->format->cpp[0] || !fb->obj[0])
 		return -EOPNOTSUPP;
+
+	base_offset = fb->offsets[0];
+	if (fb->modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED) {
+		u32 iova = msm_framebuffer_iova(fb, 0);
+
+		if (!READ_ONCE(dpu_crtc->panic_num_ctls))
+			return -ENODEV;
+
+		if (!pstate->panic_linear_fmt || !pstate->layout.plane_size[2] ||
+		    !iova || (u64)iova + pstate->layout.plane_size[2] > U32_MAX ||
+		    !dpu_plane_has_panic_pipes(pstate))
+			return -EOPNOTSUPP;
+
+		/*
+		 * Draw linear pixels into the UBWC bitstream region so metadata
+		 * stays intact until panic_flush() switches SSPP to linear.
+		 */
+		base_offset += pstate->layout.plane_size[2];
+	} else if (fb->modifier != DRM_FORMAT_MOD_LINEAR) {
+		return -EOPNOTSUPP;
+	}
 
 	drm_rect_fp_to_int(&src, &plane_state->src);
 	if (src.x1 < 0 || src.y1 < 0 || src.x2 <= src.x1 || src.y2 <= src.y1 ||
@@ -1890,7 +1947,7 @@ static int dpu_plane_get_scanout_buffer(struct drm_plane *plane,
 	width = drm_rect_width(&src);
 	height = drm_rect_height(&src);
 
-	offset = (u64)fb->offsets[0] +
+	offset = base_offset +
 		 (u64)src.y1 * fb->pitches[0] +
 		 (u64)src.x1 * fb->format->cpp[0];
 	span = (u64)(height - 1) * fb->pitches[0] +
@@ -1909,11 +1966,81 @@ static int dpu_plane_get_scanout_buffer(struct drm_plane *plane,
 
 static void dpu_plane_panic_flush(struct drm_plane *plane)
 {
+	struct drm_plane_state *plane_state = plane->state;
+	struct dpu_plane *pdpu = to_dpu_plane(plane);
+	struct dpu_plane_state *pstate;
+	struct dpu_crtc *dpu_crtc;
+	struct drm_framebuffer *fb;
+	struct dpu_hw_fmt_layout linear_layout = {};
+	enum dpu_sspp sspps[PIPES_PER_PLANE];
+	unsigned int i, num_sspps = 0;
+	unsigned long flags;
+	u32 iova;
+
 	/*
-	 * Ensure write-combining CPU writes to the linear scanout buffer are
-	 * drained to DRAM so continuous video-mode DPU scanout observes them.
+	 * Ensure write-combining CPU writes to the scanout buffer are drained
+	 * to DRAM so continuous video-mode DPU scanout observes them.
 	 */
 	wmb();
+
+	if (!plane_state || !plane_state->fb || !plane_state->crtc)
+		return;
+
+	fb = plane_state->fb;
+	if (fb->modifier != DRM_FORMAT_MOD_QCOM_COMPRESSED)
+		return;
+
+	pstate = to_dpu_plane_state(plane_state);
+	if (!pstate->panic_linear_fmt || !pstate->layout.plane_size[2])
+		return;
+
+	iova = msm_framebuffer_iova(fb, 0);
+	if (!iova || (u64)iova + pstate->layout.plane_size[2] > U32_MAX)
+		return;
+
+	dpu_crtc = to_dpu_crtc(plane_state->crtc);
+	if (!raw_spin_trylock_irqsave(&dpu_crtc->panic_lock, flags))
+		return;
+
+	if (!dpu_crtc->enabled || !dpu_crtc->panic_num_ctls)
+		goto unlock;
+
+	linear_layout.width = fb->width;
+	linear_layout.height = fb->height;
+	linear_layout.num_planes = 1;
+	linear_layout.plane_addr[0] = iova + pstate->layout.plane_size[2];
+	linear_layout.plane_pitch[0] = fb->pitches[0];
+
+	for (i = 0; i < PIPES_PER_PLANE; i++) {
+		struct dpu_sw_pipe *pipe = &pstate->pipe[i];
+
+		if (!drm_rect_width(&pstate->pipe_cfg[i].src_rect))
+			continue;
+
+		if (!pipe->sspp || !pipe->sspp->ops.setup_sourceaddress ||
+		    !pipe->sspp->ops.setup_format)
+			continue;
+
+		pipe->sspp->ops.setup_sourceaddress(pipe, &linear_layout);
+		pipe->sspp->ops.setup_format(pipe, pstate->panic_linear_fmt, 0);
+		if (pipe->sspp->ops.setup_cdp) {
+			const struct dpu_perf_cfg *perf = pdpu->catalog->perf;
+
+			pipe->sspp->ops.setup_cdp(pipe, pstate->panic_linear_fmt,
+						  perf->cdp_cfg[DPU_PERF_CDP_USAGE_RT].rd_enable);
+		}
+
+		sspps[num_sspps++] = pipe->sspp->idx;
+	}
+
+	if (num_sspps) {
+		for (i = 0; i < dpu_crtc->panic_num_ctls; i++)
+			dpu_hw_ctl_panic_flush_sspps(dpu_crtc->panic_ctls[i],
+						     sspps, num_sspps);
+	}
+
+unlock:
+	raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
 }
 
 static const struct drm_plane_funcs dpu_plane_funcs = {

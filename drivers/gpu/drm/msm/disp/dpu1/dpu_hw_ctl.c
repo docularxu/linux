@@ -187,61 +187,64 @@ static inline void dpu_hw_ctl_trigger_flush(struct dpu_hw_ctl *ctx)
 	DPU_REG_WRITE(&ctx->hw, CTL_FLUSH, ctx->pending_flush_mask);
 }
 
-static void dpu_hw_ctl_update_pending_flush_sspp(struct dpu_hw_ctl *ctx,
-	enum dpu_sspp sspp)
+u32 dpu_hw_ctl_get_sspp_flush_bit(enum dpu_sspp sspp)
 {
 	switch (sspp) {
 	case SSPP_VIG0:
-		ctx->pending_flush_mask |=  BIT(0);
-		break;
+		return BIT(0);
 	case SSPP_VIG1:
-		ctx->pending_flush_mask |= BIT(1);
-		break;
+		return BIT(1);
 	case SSPP_VIG2:
-		ctx->pending_flush_mask |= BIT(2);
-		break;
+		return BIT(2);
 	case SSPP_VIG3:
-		ctx->pending_flush_mask |= BIT(18);
-		break;
+		return BIT(18);
 	case SSPP_RGB0:
-		ctx->pending_flush_mask |= BIT(3);
-		break;
+		return BIT(3);
 	case SSPP_RGB1:
-		ctx->pending_flush_mask |= BIT(4);
-		break;
+		return BIT(4);
 	case SSPP_RGB2:
-		ctx->pending_flush_mask |= BIT(5);
-		break;
+		return BIT(5);
 	case SSPP_RGB3:
-		ctx->pending_flush_mask |= BIT(19);
-		break;
+		return BIT(19);
 	case SSPP_DMA0:
-		ctx->pending_flush_mask |= BIT(11);
-		break;
+		return BIT(11);
 	case SSPP_DMA1:
-		ctx->pending_flush_mask |= BIT(12);
-		break;
+		return BIT(12);
 	case SSPP_DMA2:
-		ctx->pending_flush_mask |= BIT(24);
-		break;
+		return BIT(24);
 	case SSPP_DMA3:
-		ctx->pending_flush_mask |= BIT(25);
-		break;
+		return BIT(25);
 	case SSPP_DMA4:
-		ctx->pending_flush_mask |= BIT(13);
-		break;
+		return BIT(13);
 	case SSPP_DMA5:
-		ctx->pending_flush_mask |= BIT(14);
-		break;
+		return BIT(14);
 	case SSPP_CURSOR0:
-		ctx->pending_flush_mask |= BIT(22);
-		break;
+		return BIT(22);
 	case SSPP_CURSOR1:
-		ctx->pending_flush_mask |= BIT(23);
-		break;
+		return BIT(23);
 	default:
-		break;
+		return 0;
 	}
+}
+
+static void dpu_hw_ctl_update_pending_flush_sspp(struct dpu_hw_ctl *ctx,
+						 enum dpu_sspp sspp)
+{
+	ctx->pending_flush_mask |= dpu_hw_ctl_get_sspp_flush_bit(sspp);
+}
+
+void dpu_hw_ctl_panic_flush_sspps(struct dpu_hw_ctl *ctx,
+				  const enum dpu_sspp *sspps,
+				  unsigned int num_sspps)
+{
+	u32 flush_mask = 0;
+	unsigned int i;
+
+	for (i = 0; i < num_sspps; i++)
+		flush_mask |= dpu_hw_ctl_get_sspp_flush_bit(sspps[i]);
+
+	if (flush_mask)
+		writel(flush_mask, ctx->hw.blk_addr + CTL_FLUSH);
 }
 
 static void dpu_hw_ctl_update_pending_flush_mixer(struct dpu_hw_ctl *ctx,

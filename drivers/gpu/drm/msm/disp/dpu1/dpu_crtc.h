@@ -152,6 +152,9 @@ struct dpu_crtc_frame_event {
  * @phandle: Pointer to power handler
  * @cur_perf      : current performance committed to clock/bandwidth driver
  * @crc_source    : CRC source
+ * @panic_lock    : raw spinlock serializing panic MMIO flush against CRTC enable/disable
+ * @panic_num_ctls: number of active CTLs available for panic SSPP flush
+ * @panic_ctls    : active CTL pointers for panic SSPP flush
  */
 struct dpu_crtc {
 	struct drm_crtc base;
@@ -164,6 +167,10 @@ struct dpu_crtc {
 	u64 play_count;
 	ktime_t vblank_cb_time;
 	bool enabled;
+
+	raw_spinlock_t panic_lock;
+	u32 panic_num_ctls;
+	struct dpu_hw_ctl *panic_ctls[CRTC_DUAL_MIXERS];
 
 	struct list_head feature_list;
 	struct list_head active_list;
