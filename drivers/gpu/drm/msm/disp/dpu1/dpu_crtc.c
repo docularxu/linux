@@ -515,6 +515,80 @@ static void _dpu_crtc_blend_setup_mixer(struct drm_crtc *crtc,
  * _dpu_crtc_blend_setup - configure crtc mixers
  * @crtc: Pointer to drm crtc structure
  */
+/*
+ * Publish the blend stages the panic path programs to unstage every plane but
+ * the primary ones, so that overlays do not cover the panic screen. Only the
+ * CTL-based staging (CTL_LAYER) is handled; mixers staged through the LM are
+ * left alone.
+ */
+static void dpu_crtc_panic_update_stage_cfg(struct drm_crtc *crtc,
+					    const struct dpu_hw_stage_cfg *stage_cfg)
+{
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
+	struct dpu_hw_stage_cfg cfg[STAGES_PER_PLANE];
+	struct dpu_sw_pipe keep[2 * PIPES_PER_PLANE];
+	unsigned int num_keep = 0, i, j, st, k;
+	struct drm_plane *plane;
+	unsigned long flags;
+	bool ok;
+
+	ok = cstate->num_mixers && cstate->num_mixers <= CRTC_DUAL_MIXERS;
+	for (i = 0; ok && i < cstate->num_mixers; i++)
+		ok = cstate->mixers[i].lm_ctl->ops.setup_blendstage &&
+		     !cstate->mixers[i].hw_lm->ops.setup_blendstage;
+
+	drm_atomic_crtc_for_each_plane(plane, crtc) {
+		const struct dpu_plane_state *pstate;
+
+		if (plane->type != DRM_PLANE_TYPE_PRIMARY ||
+		    !plane->state || !plane->state->visible)
+			continue;
+
+		pstate = to_dpu_plane_state(plane->state);
+		for (i = 0; i < PIPES_PER_PLANE; i++) {
+			if (!pstate->pipe[i].sspp)
+				continue;
+			if (num_keep == ARRAY_SIZE(keep)) {
+				ok = false;
+				break;
+			}
+			keep[num_keep++] = pstate->pipe[i];
+		}
+	}
+
+	memcpy(cfg, stage_cfg, sizeof(cfg));
+	for (i = 0; i < STAGES_PER_PLANE; i++) {
+		for (st = 0; st < DPU_STAGE_MAX; st++) {
+			for (k = 0; k < PIPES_PER_STAGE; k++) {
+				bool primary = false;
+
+				if (cfg[i].stage[st][k] == SSPP_NONE)
+					continue;
+
+				for (j = 0; j < num_keep; j++)
+					if (keep[j].sspp->idx == cfg[i].stage[st][k] &&
+					    keep[j].multirect_index ==
+					    cfg[i].multirect_index[st][k])
+						primary = true;
+
+				if (!primary) {
+					cfg[i].stage[st][k] = SSPP_NONE;
+					cfg[i].multirect_index[st][k] = DPU_SSPP_RECT_SOLO;
+				}
+			}
+		}
+	}
+
+	raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
+	dpu_crtc->panic_unstage_ok = ok && num_keep;
+	dpu_crtc->panic_num_mixers = ok ? cstate->num_mixers : 0;
+	for (i = 0; i < dpu_crtc->panic_num_mixers; i++)
+		dpu_crtc->panic_lms[i] = cstate->mixers[i].hw_lm->idx;
+	memcpy(dpu_crtc->panic_stage_cfg, cfg, sizeof(cfg));
+	raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
+}
+
 static void _dpu_crtc_blend_setup(struct drm_crtc *crtc)
 {
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
@@ -579,6 +653,8 @@ static void _dpu_crtc_blend_setup(struct drm_crtc *crtc)
 			lm->ops.setup_blendstage(lm, mixer[i].hw_lm->idx,
 				&stage_cfg[i / PIPES_PER_STAGE]);
 	}
+
+	dpu_crtc_panic_update_stage_cfg(crtc, stage_cfg);
 }
 
 /**
@@ -1467,6 +1543,7 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 	WRITE_ONCE(dpu_crtc->enabled, false);
 	WRITE_ONCE(dpu_crtc->panic_num_ctls, 0);
 	dpu_crtc->panic_pm_ok = false;
+	dpu_crtc->panic_unstage_ok = false;
 	dpu_crtc->panic_commit_busy = false;
 	dpu_crtc->panic_kickoff_ok = false;
 	dpu_crtc->panic_staged_seq = 0;

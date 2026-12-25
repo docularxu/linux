@@ -233,54 +233,56 @@ static void dpu_hw_ctl_update_pending_flush_sspp(struct dpu_hw_ctl *ctx,
 	ctx->pending_flush_mask |= dpu_hw_ctl_get_sspp_flush_bit(sspp);
 }
 
-void dpu_hw_ctl_panic_flush_sspps(struct dpu_hw_ctl *ctx,
-				  const enum dpu_sspp *sspps,
-				  unsigned int num_sspps)
+/**
+ * dpu_hw_ctl_panic_flush - flush blocks from the drm_panic path
+ * @ctx: CTL whose flush register to write
+ * @flush_mask: CTL_FLUSH bits to add
+ *
+ * Adds @flush_mask to the bits already pending in CTL_FLUSH, without touching
+ * the software pending state of a commit that may be in flight.
+ */
+void dpu_hw_ctl_panic_flush(struct dpu_hw_ctl *ctx, u32 flush_mask)
 {
-	u32 flush_mask = 0;
-	unsigned int i;
-
-	for (i = 0; i < num_sspps; i++)
-		flush_mask |= dpu_hw_ctl_get_sspp_flush_bit(sspps[i]);
-
 	if (flush_mask)
 		writel(readl(ctx->hw.blk_addr + CTL_FLUSH) | flush_mask,
 		       ctx->hw.blk_addr + CTL_FLUSH);
 }
 
-static void dpu_hw_ctl_update_pending_flush_mixer(struct dpu_hw_ctl *ctx,
-	enum dpu_lm lm)
+/**
+ * dpu_hw_ctl_get_mixer_flush_bits - CTL_FLUSH bits that latch a mixer's staging
+ * @lm: layer mixer
+ *
+ * Return: the LM bit together with the CTL bit, or 0 for an unknown mixer.
+ */
+u32 dpu_hw_ctl_get_mixer_flush_bits(enum dpu_lm lm)
 {
 	switch (lm) {
 	case LM_0:
-		ctx->pending_flush_mask |= BIT(6);
-		break;
+		return BIT(6) | CTL_FLUSH_MASK_CTL;
 	case LM_1:
-		ctx->pending_flush_mask |= BIT(7);
-		break;
+		return BIT(7) | CTL_FLUSH_MASK_CTL;
 	case LM_2:
-		ctx->pending_flush_mask |= BIT(8);
-		break;
+		return BIT(8) | CTL_FLUSH_MASK_CTL;
 	case LM_3:
-		ctx->pending_flush_mask |= BIT(9);
-		break;
+		return BIT(9) | CTL_FLUSH_MASK_CTL;
 	case LM_4:
-		ctx->pending_flush_mask |= BIT(10);
-		break;
+		return BIT(10) | CTL_FLUSH_MASK_CTL;
 	case LM_5:
-		ctx->pending_flush_mask |= BIT(20);
-		break;
+		return BIT(20) | CTL_FLUSH_MASK_CTL;
 	case LM_6:
-		ctx->pending_flush_mask |= BIT(21);
-		break;
+		return BIT(21) | CTL_FLUSH_MASK_CTL;
 	case LM_7:
-		ctx->pending_flush_mask |= BIT(27);
-		break;
+		return BIT(27) | CTL_FLUSH_MASK_CTL;
 	default:
-		break;
+		return 0;
 	}
+}
 
-	ctx->pending_flush_mask |= CTL_FLUSH_MASK_CTL;
+static void dpu_hw_ctl_update_pending_flush_mixer(struct dpu_hw_ctl *ctx,
+						  enum dpu_lm lm)
+{
+	ctx->pending_flush_mask |= dpu_hw_ctl_get_mixer_flush_bits(lm) ?:
+				   CTL_FLUSH_MASK_CTL;
 }
 
 static void dpu_hw_ctl_update_pending_flush_intf(struct dpu_hw_ctl *ctx,

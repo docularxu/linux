@@ -2153,6 +2153,30 @@ static int dpu_plane_get_scanout_buffer(struct drm_plane *plane,
 	return 0;
 }
 
+/*
+ * Leave only the primary planes staged on the CRTC's mixers, so that overlays
+ * do not cover the panic screen. The stage configuration was precomputed by
+ * the last atomic_begin(); only the mixer and CTL flush bits it needs are
+ * returned, and the caller flushes them.
+ */
+static u32 dpu_plane_panic_unstage(struct dpu_crtc *dpu_crtc)
+{
+	struct dpu_hw_ctl *ctl = dpu_crtc->panic_ctls[0];
+	u32 flush_mask = 0;
+	unsigned int i;
+
+	if (!dpu_crtc->panic_unstage_now || !ctl->ops.setup_blendstage)
+		return 0;
+
+	for (i = 0; i < dpu_crtc->panic_num_mixers; i++) {
+		ctl->ops.setup_blendstage(ctl, dpu_crtc->panic_lms[i],
+					  &dpu_crtc->panic_stage_cfg[i / PIPES_PER_STAGE]);
+		flush_mask |= dpu_hw_ctl_get_mixer_flush_bits(dpu_crtc->panic_lms[i]);
+	}
+
+	return flush_mask;
+}
+
 static void dpu_plane_panic_flush(struct drm_plane *plane)
 {
 	struct drm_plane_state *plane_state = plane->state;
@@ -2163,6 +2187,7 @@ static void dpu_plane_panic_flush(struct drm_plane *plane)
 	struct dpu_hw_fmt_layout linear_layout = {};
 	enum dpu_sspp sspps[PIPES_PER_PLANE];
 	unsigned int i, num_sspps = 0;
+	u32 flush_mask;
 	u32 iova;
 
 	/*
@@ -2175,8 +2200,14 @@ static void dpu_plane_panic_flush(struct drm_plane *plane)
 		return;
 
 	fb = plane_state->fb;
-	if (fb->modifier != DRM_FORMAT_MOD_QCOM_COMPRESSED)
+	dpu_crtc = to_dpu_crtc(plane_state->crtc);
+	if (fb->modifier != DRM_FORMAT_MOD_QCOM_COMPRESSED) {
+		/* only set while the caller holds panic_lock */
+		if (dpu_crtc->panic_unstage_now)
+			dpu_hw_ctl_panic_flush(dpu_crtc->panic_ctls[0],
+					       dpu_plane_panic_unstage(dpu_crtc));
 		return;
+	}
 
 	pstate = to_dpu_plane_state(plane_state);
 	if (!pstate->panic_linear_fmt || !pstate->layout.plane_size[2])
@@ -2186,7 +2217,6 @@ static void dpu_plane_panic_flush(struct drm_plane *plane)
 	if (!iova || (u64)iova + pstate->layout.plane_size[2] > U32_MAX)
 		return;
 
-	dpu_crtc = to_dpu_crtc(plane_state->crtc);
 	lockdep_assert_held(&dpu_crtc->panic_lock);
 
 	if (!dpu_crtc->enabled || !dpu_crtc->panic_pm_ok ||
@@ -2224,9 +2254,14 @@ static void dpu_plane_panic_flush(struct drm_plane *plane)
 		sspps[num_sspps++] = pipe->sspp->idx;
 	}
 
-	if (num_sspps)
-		dpu_hw_ctl_panic_flush_sspps(dpu_crtc->panic_ctls[0],
-					     sspps, num_sspps);
+	if (!num_sspps)
+		return;
+
+	flush_mask = dpu_plane_panic_unstage(dpu_crtc);
+	for (i = 0; i < num_sspps; i++)
+		flush_mask |= dpu_hw_ctl_get_sspp_flush_bit(sspps[i]);
+
+	dpu_hw_ctl_panic_flush(dpu_crtc->panic_ctls[0], flush_mask);
 }
 
 #ifdef CONFIG_DRM_PANIC
@@ -2279,45 +2314,51 @@ static int dpu_plane_display_panic_screen(struct drm_plane *plane,
 	struct dpu_plane_state *pstate;
 	struct dpu_crtc *dpu_crtc;
 	unsigned long flags;
+	bool ubwc, settled;
 	int ret;
 
 	if (!plane_state || !plane_state->fb || !plane_state->crtc ||
 	    !plane_state->visible)
 		return -ENODEV;
 
-	if (plane_state->fb->modifier != DRM_FORMAT_MOD_QCOM_COMPRESSED)
-		return drm_plane_helper_display_panic_screen(plane, description,
-							     panic_type,
-							     fg_color, bg_color,
-							     qr_version);
-
 	pstate = to_dpu_plane_state(plane_state);
 	dpu_crtc = to_dpu_crtc(plane_state->crtc);
+	ubwc = plane_state->fb->modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED;
 
 	/*
 	 * Acquire panic_lock before drawing into a UBWC buffer so conversion
 	 * cannot be abandoned after overwriting compressed payload, and verify
 	 * this plane state is already latched in hardware with no commit in
 	 * flight (preventing stale hardware crop/pipe state from reading out
-	 * of bounds).
+	 * of bounds). A linear buffer is drawn in any case; the same checks
+	 * only decide whether the other planes may be unstaged.
 	 */
-	if (!raw_spin_trylock_irqsave(&dpu_crtc->panic_lock, flags))
-		return -EBUSY;
+	if (!raw_spin_trylock_irqsave(&dpu_crtc->panic_lock, flags)) {
+		if (ubwc)
+			return -EBUSY;
 
-	if (!dpu_crtc->enabled || !dpu_crtc->panic_pm_ok ||
-	    dpu_crtc->panic_commit_busy || dpu_crtc->panic_num_ctls != 1 ||
-	    !pstate->panic_seq ||
-	    dpu_crtc->panic_latched_seq != pstate->panic_seq ||
-	    dpu_crtc->panic_primary_writing ||
-	    dpu_crtc->panic_kickoff_active ||
-	    dpu_plane_panic_flush_pending(pstate, dpu_crtc)) {
+		return drm_plane_helper_display_panic_screen(plane, description,
+							     panic_type, fg_color,
+							     bg_color, qr_version);
+	}
+
+	settled = dpu_crtc->enabled && dpu_crtc->panic_pm_ok &&
+		  !dpu_crtc->panic_commit_busy && dpu_crtc->panic_num_ctls == 1 &&
+		  pstate->panic_seq &&
+		  dpu_crtc->panic_latched_seq == pstate->panic_seq &&
+		  !dpu_crtc->panic_primary_writing &&
+		  !dpu_crtc->panic_kickoff_active;
+
+	if (ubwc && (!settled || dpu_plane_panic_flush_pending(pstate, dpu_crtc))) {
 		ret = -EBUSY;
 		goto unlock;
 	}
 
+	dpu_crtc->panic_unstage_now = settled && dpu_crtc->panic_unstage_ok;
 	ret = drm_plane_helper_display_panic_screen(plane, description,
 						    panic_type, fg_color,
 						    bg_color, qr_version);
+	dpu_crtc->panic_unstage_now = false;
 
 unlock:
 	raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);

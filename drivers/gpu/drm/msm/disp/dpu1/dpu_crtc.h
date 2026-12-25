@@ -13,6 +13,7 @@
 #include <drm/drm_crtc.h>
 #include "dpu_kms.h"
 #include "dpu_core_perf.h"
+#include "dpu_hw_ctl.h"
 
 #define DPU_CRTC_NAME_SIZE	12
 
@@ -162,6 +163,13 @@ struct dpu_crtc_frame_event {
  * @panic_primary_writing : number of primary planes on this CRTC whose SSPP
  *                          registers are being written by atomic_update
  * @panic_kickoff_active : dpu_crtc_commit_kickoff() is issuing CTL flushes
+ * @panic_unstage_ok  : panic_stage_cfg matches the mixers and primary planes
+ *                      of the last atomic_flush() and can be programmed
+ * @panic_unstage_now : the panic path holds panic_lock and may unstage now
+ * @panic_num_mixers  : number of entries in @panic_lms
+ * @panic_lms         : layer mixers of this CRTC, in mixer order
+ * @panic_stage_cfg   : blend stages with only the primary planes' pipes, used
+ *                      to unstage the other planes from the panic screen
  * @panic_kickoff_ok  : kickoff issued and not yet completed or failed
  * @panic_staged_seq  : primary plane panic_seq programmed in the current/last commit
  * @panic_latched_seq : primary plane panic_seq confirmed latched by wait_flush
@@ -185,6 +193,11 @@ struct dpu_crtc {
 	bool panic_commit_busy;
 	unsigned int panic_primary_writing;
 	bool panic_kickoff_active;
+	bool panic_unstage_ok;
+	bool panic_unstage_now;
+	unsigned int panic_num_mixers;
+	enum dpu_lm panic_lms[CRTC_DUAL_MIXERS];
+	struct dpu_hw_stage_cfg panic_stage_cfg[STAGES_PER_PLANE];
 	bool panic_kickoff_ok;
 	u64 panic_staged_seq;
 	u64 panic_latched_seq;
