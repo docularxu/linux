@@ -170,6 +170,10 @@ struct dpu_crtc_frame_event {
  * @panic_lms         : layer mixers of this CRTC, in mixer order
  * @panic_stage_cfg   : blend stages with only the primary planes' pipes, used
  *                      to unstage the other planes from the panic screen
+ * @panic_active_fetch : SSPPs of the primary planes, the only ones left
+ *                      fetching once the other planes are unstaged
+ * @panic_blend_writing : _dpu_crtc_blend_setup() is writing the CTL and LM
+ *                      blend registers
  * @panic_kickoff_ok  : kickoff issued and not yet completed or failed
  * @panic_staged_seq  : primary plane panic_seq programmed in the current/last commit
  * @panic_latched_seq : primary plane panic_seq confirmed latched by wait_flush
@@ -198,6 +202,8 @@ struct dpu_crtc {
 	unsigned int panic_num_mixers;
 	enum dpu_lm panic_lms[CRTC_DUAL_MIXERS];
 	struct dpu_hw_stage_cfg panic_stage_cfg[STAGES_PER_PLANE];
+	DECLARE_BITMAP(panic_active_fetch, SSPP_MAX);
+	unsigned int panic_blend_writing;
 	bool panic_kickoff_ok;
 	u64 panic_staged_seq;
 	u64 panic_latched_seq;

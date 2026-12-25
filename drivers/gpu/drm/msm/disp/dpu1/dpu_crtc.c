@@ -528,10 +528,11 @@ static void dpu_crtc_panic_update_stage_cfg(struct drm_crtc *crtc,
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
 	struct dpu_hw_stage_cfg cfg[STAGES_PER_PLANE];
 	struct dpu_sw_pipe keep[2 * PIPES_PER_PLANE];
+	DECLARE_BITMAP(active_fetch, SSPP_MAX);
 	unsigned int num_keep = 0, i, j, st, k;
+	bool ok, has_others = false;
 	struct drm_plane *plane;
 	unsigned long flags;
-	bool ok;
 
 	ok = cstate->num_mixers && cstate->num_mixers <= CRTC_DUAL_MIXERS;
 	for (i = 0; ok && i < cstate->num_mixers; i++)
@@ -557,6 +558,10 @@ static void dpu_crtc_panic_update_stage_cfg(struct drm_crtc *crtc,
 		}
 	}
 
+	bitmap_zero(active_fetch, SSPP_MAX);
+	for (j = 0; j < num_keep; j++)
+		set_bit(keep[j].sspp->idx, active_fetch);
+
 	memcpy(cfg, stage_cfg, sizeof(cfg));
 	for (i = 0; i < STAGES_PER_PLANE; i++) {
 		for (st = 0; st < DPU_STAGE_MAX; st++) {
@@ -575,13 +580,16 @@ static void dpu_crtc_panic_update_stage_cfg(struct drm_crtc *crtc,
 				if (!primary) {
 					cfg[i].stage[st][k] = SSPP_NONE;
 					cfg[i].multirect_index[st][k] = DPU_SSPP_RECT_SOLO;
+					has_others = true;
 				}
 			}
 		}
 	}
 
 	raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
-	dpu_crtc->panic_unstage_ok = ok && num_keep;
+	/* with nothing but the primary staged, the panic path stays MMIO-free */
+	dpu_crtc->panic_unstage_ok = ok && num_keep && has_others;
+	bitmap_copy(dpu_crtc->panic_active_fetch, active_fetch, SSPP_MAX);
 	dpu_crtc->panic_num_mixers = ok ? cstate->num_mixers : 0;
 	for (i = 0; i < dpu_crtc->panic_num_mixers; i++)
 		dpu_crtc->panic_lms[i] = cstate->mixers[i].hw_lm->idx;
@@ -1146,7 +1154,19 @@ static void dpu_crtc_atomic_begin(struct drm_crtc *crtc,
 	if (unlikely(!cstate->num_mixers))
 		return;
 
+	/*
+	 * The blend setup clears and rewrites CTL_LAYER*, CTL_FETCH_PIPE_ACTIVE
+	 * and the LM blend registers. Keep the panic unstaging out meanwhile.
+	 */
+	raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
+	dpu_crtc->panic_blend_writing++;
+	raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
+
 	_dpu_crtc_blend_setup(crtc);
+
+	raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
+	dpu_crtc->panic_blend_writing--;
+	raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
 
 	_dpu_crtc_setup_cp_blocks(crtc);
 

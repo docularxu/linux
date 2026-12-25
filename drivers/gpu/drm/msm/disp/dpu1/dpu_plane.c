@@ -730,8 +730,9 @@ static bool dpu_plane_crtc_has_video_encoder(const struct drm_plane_state *new_s
 }
 
 /*
- * Whether @new_state programs the SSPPs exactly as @old_state did, so that
- * hardware which latched @old_state is also showing @new_state.
+ * Whether @new_state programs the SSPPs, and the plane's blend stage, exactly
+ * as @old_state did, so that hardware which latched @old_state is also
+ * showing @new_state.
  */
 static bool dpu_plane_panic_state_equal(const struct drm_plane_state *old_state,
 					const struct drm_plane_state *new_state)
@@ -746,6 +747,10 @@ static bool dpu_plane_panic_state_equal(const struct drm_plane_state *old_state,
 	    old_state->rotation != new_state->rotation ||
 	    !drm_rect_equals(&old_state->src, &new_state->src) ||
 	    !drm_rect_equals(&old_state->dst, &new_state->dst) ||
+	    old_state->normalized_zpos != new_state->normalized_zpos ||
+	    old_state->alpha != new_state->alpha ||
+	    old_state->pixel_blend_mode != new_state->pixel_blend_mode ||
+	    old_pstate->stage != new_pstate->stage ||
 	    old_pstate->needs_dirtyfb != new_pstate->needs_dirtyfb)
 		return false;
 
@@ -2174,6 +2179,10 @@ static u32 dpu_plane_panic_unstage(struct dpu_crtc *dpu_crtc)
 		flush_mask |= dpu_hw_ctl_get_mixer_flush_bits(dpu_crtc->panic_lms[i]);
 	}
 
+	/* stop the unstaged SSPPs from fetching as well (DPU 7.x and later) */
+	if (ctl->ops.set_active_fetch_pipes)
+		ctl->ops.set_active_fetch_pipes(ctl, dpu_crtc->panic_active_fetch);
+
 	return flush_mask;
 }
 
@@ -2278,19 +2287,13 @@ static void dpu_plane_panic_flush(struct drm_plane *plane)
 #define DPU_PLANE_PANIC_FLUSH_WAIT_US	40000
 #define DPU_PLANE_PANIC_FLUSH_POLL_US	100
 
-static bool dpu_plane_panic_flush_pending(const struct dpu_plane_state *pstate,
-					  struct dpu_crtc *dpu_crtc)
+static bool dpu_plane_panic_flush_pending(struct dpu_crtc *dpu_crtc, u32 mask)
 {
 	struct dpu_hw_ctl *ctl = dpu_crtc->panic_ctls[0];
-	u32 mask = 0;
 	unsigned int i;
 
-	for (i = 0; i < PIPES_PER_PLANE; i++) {
-		if (!drm_rect_width(&pstate->pipe_cfg[i].src_rect) ||
-		    !pstate->pipe[i].sspp)
-			continue;
-		mask |= dpu_hw_ctl_get_sspp_flush_bit(pstate->pipe[i].sspp->idx);
-	}
+	if (!mask)
+		return false;
 
 	if (!ctl->ops.get_flush_register)
 		return true;
@@ -2302,6 +2305,34 @@ static bool dpu_plane_panic_flush_pending(const struct dpu_plane_state *pstate,
 	}
 
 	return true;
+}
+
+/* CTL_FLUSH bits of the plane's active SSPPs */
+static u32 dpu_plane_panic_sspp_mask(const struct dpu_plane_state *pstate)
+{
+	u32 mask = 0;
+	unsigned int i;
+
+	for (i = 0; i < PIPES_PER_PLANE; i++) {
+		if (!drm_rect_width(&pstate->pipe_cfg[i].src_rect) ||
+		    !pstate->pipe[i].sspp)
+			continue;
+		mask |= dpu_hw_ctl_get_sspp_flush_bit(pstate->pipe[i].sspp->idx);
+	}
+
+	return mask;
+}
+
+/* CTL_FLUSH bits of the CTL and of every mixer the unstaging reprograms */
+static u32 dpu_plane_panic_mixer_mask(const struct dpu_crtc *dpu_crtc)
+{
+	u32 mask = 0;
+	unsigned int i;
+
+	for (i = 0; i < dpu_crtc->panic_num_mixers; i++)
+		mask |= dpu_hw_ctl_get_mixer_flush_bits(dpu_crtc->panic_lms[i]);
+
+	return mask;
 }
 
 static int dpu_plane_display_panic_screen(struct drm_plane *plane,
@@ -2349,12 +2380,24 @@ static int dpu_plane_display_panic_screen(struct drm_plane *plane,
 		  !dpu_crtc->panic_primary_writing &&
 		  !dpu_crtc->panic_kickoff_active;
 
-	if (ubwc && (!settled || dpu_plane_panic_flush_pending(pstate, dpu_crtc))) {
+	if (ubwc && (!settled ||
+		     dpu_plane_panic_flush_pending(dpu_crtc,
+						   dpu_plane_panic_sspp_mask(pstate)))) {
 		ret = -EBUSY;
 		goto unlock;
 	}
 
-	dpu_crtc->panic_unstage_now = settled && dpu_crtc->panic_unstage_ok;
+	/*
+	 * Unstaging rewrites CTL_LAYER* and CTL_FETCH_PIPE_ACTIVE, whose stage
+	 * fields are split across registers. Only do it with no blend setup
+	 * in progress and no mixer or CTL flush armed, so that the new values
+	 * latch only through the flush panic_flush() issues. Otherwise just
+	 * draw.
+	 */
+	dpu_crtc->panic_unstage_now = settled && dpu_crtc->panic_unstage_ok &&
+				      !dpu_crtc->panic_blend_writing &&
+				      !dpu_plane_panic_flush_pending(dpu_crtc,
+						dpu_plane_panic_mixer_mask(dpu_crtc));
 	ret = drm_plane_helper_display_panic_screen(plane, description,
 						    panic_type, fg_color,
 						    bg_color, qr_version);
