@@ -164,7 +164,7 @@ struct dpu_crtc_frame_event {
  *                          registers are being written by atomic_update
  * @panic_kickoff_active : dpu_crtc_commit_kickoff() is issuing CTL flushes
  * @panic_unstage_ok  : panic_stage_cfg matches the mixers and primary planes
- *                      of the last atomic_flush() and can be programmed
+ *                      of the last atomic_begin() and can be programmed
  * @panic_unstage_now : the panic path holds panic_lock and may unstage now
  * @panic_num_mixers  : number of entries in @panic_lms
  * @panic_lms         : layer mixers of this CRTC, in mixer order

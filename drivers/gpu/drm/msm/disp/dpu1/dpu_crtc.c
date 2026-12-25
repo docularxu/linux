@@ -587,7 +587,7 @@ static void dpu_crtc_panic_update_stage_cfg(struct drm_crtc *crtc,
 	}
 
 	raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
-	/* with nothing but the primary staged, the panic path stays MMIO-free */
+	/* with only the primary staged, the linear panic path stays MMIO-free */
 	dpu_crtc->panic_unstage_ok = ok && num_keep && has_others;
 	bitmap_copy(dpu_crtc->panic_active_fetch, active_fetch, SSPP_MAX);
 	dpu_crtc->panic_num_mixers = ok ? cstate->num_mixers : 0;
