@@ -717,6 +717,81 @@ static bool dpu_plane_crtc_has_video_encoder(const struct drm_plane_state *new_s
 	return false;
 }
 
+/*
+ * Whether @new_state programs the SSPPs exactly as @old_state did, so that
+ * hardware which latched @old_state is also showing @new_state.
+ */
+static bool dpu_plane_panic_state_equal(const struct drm_plane_state *old_state,
+					const struct drm_plane_state *new_state)
+{
+	const struct dpu_plane_state *old_pstate = to_dpu_plane_state(old_state);
+	const struct dpu_plane_state *new_pstate = to_dpu_plane_state(new_state);
+	unsigned int i;
+
+	if (old_state->fb != new_state->fb ||
+	    old_state->crtc != new_state->crtc ||
+	    old_state->visible != new_state->visible ||
+	    old_state->rotation != new_state->rotation ||
+	    !drm_rect_equals(&old_state->src, &new_state->src) ||
+	    !drm_rect_equals(&old_state->dst, &new_state->dst) ||
+	    old_pstate->needs_dirtyfb != new_pstate->needs_dirtyfb)
+		return false;
+
+	for (i = 0; i < PIPES_PER_PLANE; i++) {
+		const struct dpu_sw_pipe *old_pipe = &old_pstate->pipe[i];
+		const struct dpu_sw_pipe *new_pipe = &new_pstate->pipe[i];
+
+		if (old_pipe->sspp != new_pipe->sspp ||
+		    old_pipe->multirect_index != new_pipe->multirect_index ||
+		    old_pipe->multirect_mode != new_pipe->multirect_mode ||
+		    !drm_rect_equals(&old_pstate->pipe_cfg[i].src_rect,
+				     &new_pstate->pipe_cfg[i].src_rect) ||
+		    !drm_rect_equals(&old_pstate->pipe_cfg[i].dst_rect,
+				     &new_pstate->pipe_cfg[i].dst_rect))
+			return false;
+	}
+
+	return true;
+}
+
+/*
+ * A modeset tears the CRTC's encoders down before atomic_begin() can mark it
+ * busy, and a colour management change can move its LMs and CTLs. A fresh
+ * sequence keeps the UBWC panic conversion out of such a commit from the
+ * moment its state is swapped in, until it completes.
+ */
+static bool dpu_plane_panic_needs_fresh_seq(const struct drm_plane_state *new_state)
+{
+	const struct drm_crtc_state *crtc_state;
+
+	crtc_state = drm_atomic_get_new_crtc_state(new_state->state, new_state->crtc);
+	return drm_atomic_crtc_needs_modeset(crtc_state) ||
+	       crtc_state->color_mgmt_changed;
+}
+
+/**
+ * dpu_plane_panic_state_changed - whether a commit reprograms a plane's SSPPs
+ * @plane:	Pointer to drm plane
+ * @old_state:	Plane state before the commit
+ * @new_state:	Plane state after the commit
+ *
+ * Return: true if @new_state programs the plane's SSPPs differently from
+ * @old_state, or if atomic_flush() may colour-fill the plane.
+ */
+bool dpu_plane_panic_state_changed(struct drm_plane *plane,
+				   const struct drm_plane_state *old_state,
+				   const struct drm_plane_state *new_state)
+{
+	struct dpu_plane *pdpu = to_dpu_plane(plane);
+
+	if (pdpu->is_error || (pdpu->color_fill & DPU_PLANE_COLOR_FILL_FLAG))
+		return true;
+
+	return to_dpu_plane_state(old_state)->panic_seq !=
+	       to_dpu_plane_state(new_state)->panic_seq ||
+	       !dpu_plane_panic_state_equal(old_state, new_state);
+}
+
 static void dpu_plane_prepare_panic_vaddr(struct drm_plane *plane,
 					  struct drm_plane_state *new_state)
 {
@@ -765,6 +840,7 @@ static void dpu_plane_prepare_panic_vaddr(struct drm_plane *plane,
 	 */
 	vaddr = msm_gem_get_vaddr(obj);
 	if (!IS_ERR(vaddr)) {
+		const struct drm_plane_state *old_state;
 		unsigned int i;
 
 		if (linear_fmt) {
@@ -782,7 +858,19 @@ static void dpu_plane_prepare_panic_vaddr(struct drm_plane *plane,
 
 		pstate->panic_vaddr = vaddr;
 		pstate->panic_linear_fmt = linear_fmt;
-		pstate->panic_seq = atomic64_inc_return(&dpu_kms->panic_state_seq);
+		/*
+		 * A commit that leaves this plane's SSPP programming unchanged,
+		 * such as an overlay flip that pulls the primary into the state,
+		 * keeps the sequence the hardware already latched.
+		 */
+		old_state = drm_atomic_get_old_plane_state(new_state->state, plane);
+		if (to_dpu_plane_state(old_state)->panic_seq &&
+		    !dpu_plane_panic_needs_fresh_seq(new_state) &&
+		    dpu_plane_panic_state_equal(old_state, new_state))
+			pstate->panic_seq = to_dpu_plane_state(old_state)->panic_seq;
+		else
+			pstate->panic_seq =
+				atomic64_inc_return(&dpu_kms->panic_state_seq);
 	}
 }
 
@@ -1810,15 +1898,36 @@ static void dpu_plane_atomic_update(struct drm_plane *plane,
 	struct dpu_plane *pdpu = to_dpu_plane(plane);
 	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state,
 									   plane);
+	struct dpu_crtc *dpu_crtc = NULL;
+	unsigned long flags;
 
 	pdpu->is_error = false;
 
 	DPU_DEBUG_PLANE(pdpu, "\n");
 
+	/*
+	 * A commit that leaves the CRTC idle for drm_panic still rewrites the
+	 * primary plane's SSPP registers. Tell the UBWC panic conversion, so it
+	 * never interleaves its own writes with these.
+	 */
+	if (IS_ENABLED(CONFIG_DRM_PANIC) &&
+	    plane->type == DRM_PLANE_TYPE_PRIMARY && new_state->crtc) {
+		dpu_crtc = to_dpu_crtc(new_state->crtc);
+		raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
+		dpu_crtc->panic_primary_writing++;
+		raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
+	}
+
 	if (!new_state->visible) {
 		_dpu_plane_atomic_disable(plane);
 	} else {
 		dpu_plane_sspp_atomic_update(plane, new_state);
+	}
+
+	if (dpu_crtc) {
+		raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
+		dpu_crtc->panic_primary_writing--;
+		raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
 	}
 }
 
@@ -1994,7 +2103,10 @@ static bool dpu_plane_format_mod_supported(struct drm_plane *plane,
  * current commit has not completed may still fetch a buffer that its new state
  * no longer shows. Treat any such CRTC as possibly sharing the buffer,
  * including one that its new state turns off but that is not disabled yet.
- * Commits on the plane's own CRTC are covered by its latched-state checks.
+ * On the plane's own CRTC the latched-state checks cover the primary itself,
+ * and only a commit that atomic check found may change another reader of the
+ * primary's buffers or SSPPs counts: atomic_begin(), which marks the CRTC
+ * busy, has not run yet right after the state swap.
  */
 static bool dpu_plane_panic_bo_shared(struct drm_plane *plane,
 				      const struct drm_gem_object *obj)
@@ -2005,11 +2117,16 @@ static bool dpu_plane_panic_bo_shared(struct drm_plane *plane,
 
 	drm_for_each_crtc(crtc, plane->dev) {
 		const struct drm_crtc_state *crtc_state = READ_ONCE(crtc->state);
+		const struct dpu_crtc_state *cstate;
 
-		if (crtc != plane->state->crtc && crtc_state &&
-		    (crtc_state->active || READ_ONCE(to_dpu_crtc(crtc)->enabled)) &&
+		if (!crtc_state ||
+		    (!crtc_state->active && !READ_ONCE(to_dpu_crtc(crtc)->enabled)))
+			continue;
+
+		cstate = to_dpu_crtc_state(crtc_state);
+		if ((crtc != plane->state->crtc || cstate->panic_alias_pending) &&
 		    READ_ONCE(to_dpu_crtc(crtc)->panic_completed_seq) !=
-		    to_dpu_crtc_state(crtc_state)->panic_commit_seq)
+		    cstate->panic_commit_seq)
 			return true;
 	}
 
@@ -2158,10 +2275,18 @@ static void dpu_plane_panic_flush(struct drm_plane *plane)
 
 #ifdef CONFIG_DRM_PANIC
 /*
- * panic_flush() only arms the SSPP flush; the hardware latches it at the next
- * vblank on its own. Poll for it with a bounded budget of 100 ms, more than two
- * frames at 24 Hz.
+ * An unrelated commit that has kicked off leaves the SSPP flush bits of every
+ * plane on the CRTC pending, including the primary's. panic_flush() writes the
+ * primary SSPP registers one at a time, so a vblank latching that pending
+ * flush in between could pick up a half-converted pipe. Only convert once no
+ * primary SSPP flush is pending; after that the writes latch only through
+ * panic_flush()'s own flush. With nothing left to issue a new flush (that is
+ * excluded by panic_kickoff_active), a pending one latches at the next vblank
+ * on its own, so poll for it. The polls before drawing share a budget of
+ * 40 ms, more than a frame at 30 Hz; the wait for the panic's own flush has
+ * 100 ms of its own.
  */
+#define DPU_PLANE_PANIC_FLUSH_WAIT_US	40000
 #define DPU_PLANE_PANIC_FLUSH_POLL_US	100
 #define DPU_PLANE_PANIC_POST_WAIT_US	100000
 
@@ -2207,7 +2332,7 @@ static int dpu_plane_display_panic_screen(struct drm_plane *plane,
 {
 	struct drm_plane_state *plane_state = plane->state;
 	struct dpu_plane_state *pstate;
-	unsigned int budget_us = DPU_PLANE_PANIC_POST_WAIT_US;
+	unsigned int budget_us = DPU_PLANE_PANIC_FLUSH_WAIT_US;
 	struct dpu_crtc *dpu_crtc;
 	unsigned long flags;
 	int ret;
@@ -2238,7 +2363,12 @@ static int dpu_plane_display_panic_screen(struct drm_plane *plane,
 	if (!dpu_crtc->enabled || !dpu_crtc->panic_pm_ok ||
 	    dpu_crtc->panic_commit_busy || dpu_crtc->panic_num_ctls != 1 ||
 	    !pstate->panic_seq ||
-	    dpu_crtc->panic_latched_seq != pstate->panic_seq) {
+	    dpu_crtc->panic_latched_seq != pstate->panic_seq ||
+	    dpu_crtc->panic_primary_writing ||
+	    dpu_crtc->panic_kickoff_active ||
+	    dpu_plane_panic_flush_pending(dpu_crtc,
+					  dpu_plane_panic_sspp_mask(pstate),
+					  &budget_us)) {
 		ret = -EBUSY;
 		goto unlock;
 	}
@@ -2257,10 +2387,13 @@ static int dpu_plane_display_panic_screen(struct drm_plane *plane,
 	 * If it has not latched after 100 ms, the lock is dropped anyway and
 	 * a following commit can still race with it.
 	 */
-	if (!ret)
+	if (!ret) {
+		/* a budget of its own: more than two frames even at 24 Hz */
+		budget_us = DPU_PLANE_PANIC_POST_WAIT_US;
 		dpu_plane_panic_flush_pending(dpu_crtc,
 					      dpu_plane_panic_sspp_mask(pstate),
 					      &budget_us);
+	}
 
 unlock:
 	raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);

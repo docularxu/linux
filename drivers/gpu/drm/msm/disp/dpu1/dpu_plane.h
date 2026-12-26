@@ -68,6 +68,10 @@ struct drm_plane *dpu_plane_init_virtual(struct drm_device *dev,
 					 enum drm_plane_type type,
 					 unsigned long possible_crtcs);
 
+bool dpu_plane_panic_state_changed(struct drm_plane *plane,
+				   const struct drm_plane_state *old_state,
+				   const struct drm_plane_state *new_state);
+
 int dpu_plane_color_fill(struct drm_plane *plane,
 		uint32_t color, uint32_t alpha);
 

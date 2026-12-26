@@ -937,6 +937,161 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
 	}
 }
 
+#define DPU_CRTC_PANIC_MAX_SSPPS	(4 * PIPES_PER_PLANE)
+
+static bool dpu_crtc_panic_sspp_listed(struct dpu_hw_sspp *const *sspps,
+				       unsigned int num, const struct dpu_hw_sspp *sspp)
+{
+	unsigned int i;
+
+	for (i = 0; i < num; i++)
+		if (sspps[i] == sspp)
+			return true;
+
+	return false;
+}
+
+/* Returns false if the list is full, so the caller can fail closed. */
+static bool dpu_crtc_panic_add_sspps(struct dpu_hw_sspp **sspps, unsigned int *num,
+				     const struct drm_plane_state *state)
+{
+	const struct dpu_plane_state *pstate = to_dpu_plane_state(state);
+	unsigned int i;
+
+	for (i = 0; i < PIPES_PER_PLANE; i++) {
+		struct dpu_hw_sspp *sspp = pstate->pipe[i].sspp;
+
+		if (!sspp || dpu_crtc_panic_sspp_listed(sspps, *num, sspp))
+			continue;
+		if (*num == DPU_CRTC_PANIC_MAX_SSPPS)
+			return false;
+		sspps[(*num)++] = sspp;
+	}
+
+	return true;
+}
+
+static bool dpu_crtc_panic_state_uses(struct dpu_hw_sspp *const *sspps, unsigned int num,
+				      const struct drm_plane_state *state)
+{
+	const struct dpu_plane_state *pstate = to_dpu_plane_state(state);
+	unsigned int i;
+
+	for (i = 0; i < PIPES_PER_PLANE; i++)
+		if (pstate->pipe[i].sspp &&
+		    dpu_crtc_panic_sspp_listed(sspps, num, pstate->pipe[i].sspp))
+			return true;
+
+	return false;
+}
+
+#define DPU_CRTC_PANIC_MAX_OBJS		(2 * ARRAY_SIZE(((struct drm_framebuffer *)0)->obj))
+
+/* Whether @state scans out any of the @num GEM objects in @objs */
+static bool dpu_crtc_panic_state_uses_bo(struct drm_gem_object *const *objs,
+					 unsigned int num,
+					 const struct drm_plane_state *state)
+{
+	unsigned int i, j;
+
+	if (!state->fb)
+		return false;
+
+	for (i = 0; i < ARRAY_SIZE(state->fb->obj); i++)
+		for (j = 0; j < num; j++)
+			if (state->fb->obj[i] && state->fb->obj[i] == objs[j])
+				return true;
+
+	return false;
+}
+
+/*
+ * Whether this commit may reprogram anything the UBWC panic conversion
+ * depends on: the primary plane's SSPPs, an SSPP the primary shares with
+ * another plane (multirect), or the CRTC's LM/CTL resources. Atomic check
+ * pulls every plane on the CRTC into the commit, so membership alone does
+ * not tell; an unchanged primary keeps its panic_seq (see
+ * dpu_plane_prepare_panic_vaddr()), and only a changed one counts.
+ * Atomic check passes @check_primary false: panic_seq is not known yet then,
+ * and a changed primary is caught by its own panic_seq anyway.
+ */
+static bool dpu_crtc_commit_affects_panic_scanout(struct drm_crtc *crtc,
+						  struct drm_atomic_commit *state,
+						  bool check_primary)
+{
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+	struct dpu_hw_sspp *sspps[DPU_CRTC_PANIC_MAX_SSPPS];
+	struct drm_gem_object *objs[DPU_CRTC_PANIC_MAX_OBJS];
+	struct drm_plane_state *old_pstate, *new_pstate;
+	const struct drm_plane_state *cur;
+	struct drm_crtc_state *crtc_state;
+	unsigned int num = 0, num_objs = 0, j;
+	struct drm_plane *plane;
+	int i;
+
+	crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+	if (drm_atomic_crtc_needs_modeset(crtc_state) ||
+	    crtc_state->color_mgmt_changed || dpu_crtc->smmu_state.transition_error)
+		return true;
+
+	drm_for_each_plane_mask(plane, crtc->dev, crtc_state->plane_mask) {
+		if (plane->type != DRM_PLANE_TYPE_PRIMARY)
+			continue;
+
+		old_pstate = drm_atomic_get_old_plane_state(state, plane);
+		new_pstate = drm_atomic_get_new_plane_state(state, plane);
+		if (check_primary && old_pstate && new_pstate &&
+		    dpu_plane_panic_state_changed(plane, old_pstate, new_pstate))
+			return true;
+
+		if (old_pstate && !dpu_crtc_panic_add_sspps(sspps, &num, old_pstate))
+			return true;
+		/*
+		 * A primary that is not in the commit can only be swapped out by
+		 * a commit that takes this CRTC too: during atomic check that
+		 * needs the CRTC lock held here, and later it waits for this
+		 * commit's hw_done.
+		 */
+		cur = __drm_atomic_get_current_plane_state(state, plane);
+		if (!dpu_crtc_panic_add_sspps(sspps, &num, cur))
+			return true;
+
+		/* the primary is unchanged here, so its current fb is the one */
+		for (j = 0; cur->fb && j < ARRAY_SIZE(cur->fb->obj); j++) {
+			if (!cur->fb->obj[j])
+				continue;
+			if (num_objs == ARRAY_SIZE(objs))
+				return true;
+			objs[num_objs++] = cur->fb->obj[j];
+		}
+	}
+
+	for_each_oldnew_plane_in_state(state, plane, old_pstate, new_pstate, i) {
+		if (plane->type == DRM_PLANE_TYPE_PRIMARY &&
+		    (old_pstate->crtc == crtc) != (new_pstate->crtc == crtc))
+			return true;
+
+		if (plane->type == DRM_PLANE_TYPE_PRIMARY &&
+		    new_pstate->crtc == crtc)
+			continue;
+
+		if (dpu_crtc_panic_state_uses(sspps, num, old_pstate) ||
+		    dpu_crtc_panic_state_uses(sspps, num, new_pstate))
+			return true;
+
+		/*
+		 * A plane that shows, or showed until this commit latches, a
+		 * buffer of the primary would still decode it while the panic
+		 * draws into it.
+		 */
+		if (dpu_crtc_panic_state_uses_bo(objs, num_objs, old_pstate) ||
+		    dpu_crtc_panic_state_uses_bo(objs, num_objs, new_pstate))
+			return true;
+	}
+
+	return false;
+}
+
 static void dpu_crtc_atomic_begin(struct drm_crtc *crtc,
 		struct drm_atomic_commit *state)
 {
@@ -953,7 +1108,13 @@ static void dpu_crtc_atomic_begin(struct drm_crtc *crtc,
 
 	if (IS_ENABLED(CONFIG_DRM_PANIC)) {
 		raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
-		dpu_crtc->panic_commit_busy = true;
+		/*
+		 * Coalesced async commits flush together, so a commit that does
+		 * not affect the conversion must not clear a pending one's busy
+		 * mark; dpu_crtc_complete_commit() and dpu_crtc_disable() clear it.
+		 */
+		dpu_crtc->panic_commit_busy |=
+			dpu_crtc_commit_affects_panic_scanout(crtc, state, true);
 		dpu_crtc->panic_kickoff_ok = false;
 		raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
 	}
@@ -1216,6 +1377,18 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 	if (unlikely(!cstate->num_mixers))
 		return;
 
+	/*
+	 * The kickoff below writes CTL_FLUSH for every plane on the CRTC,
+	 * including an unchanged primary. Keep the UBWC panic conversion out
+	 * while it runs, so the panic never sees a clear flush register and
+	 * then has a flush armed under it.
+	 */
+	if (IS_ENABLED(CONFIG_DRM_PANIC)) {
+		raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
+		dpu_crtc->panic_kickoff_active = true;
+		raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
+	}
+
 	DPU_ATRACE_BEGIN("crtc_commit");
 
 	drm_for_each_encoder_mask(encoder, crtc->dev,
@@ -1260,6 +1433,12 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 	reinit_completion(&dpu_crtc->frame_done_comp);
 
 end:
+	if (IS_ENABLED(CONFIG_DRM_PANIC)) {
+		raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
+		dpu_crtc->panic_kickoff_active = false;
+		raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
+	}
+
 	DPU_ATRACE_END("crtc_commit");
 }
 
@@ -1709,6 +1888,15 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 		if (rc < 0)
 			return rc;
 	}
+
+	/*
+	 * The state is swapped in before atomic_begin() classifies the commit,
+	 * so record here, with the planes assigned, whether it may change
+	 * another reader of the primary's buffers or SSPPs.
+	 */
+	if (IS_ENABLED(CONFIG_DRM_PANIC))
+		cstate->panic_alias_pending =
+			dpu_crtc_commit_affects_panic_scanout(crtc, state, false);
 
 	if (!crtc_state->enable || !drm_atomic_crtc_effectively_active(crtc_state)) {
 		DRM_DEBUG_ATOMIC("crtc%d -> enable %d, active %d, skip atomic_check\n",

@@ -161,7 +161,11 @@ struct dpu_crtc_frame_event {
  *                      atomic_flush() programmed
  * @panic_completed_seq : panic_commit_seq of the last commit on this CRTC that
  *                      completed
- * @panic_commit_busy : true while an atomic commit is programming/flushing hardware
+ * @panic_commit_busy : true while an atomic commit that may change the primary
+ *                      plane's SSPPs or the CRTC's LM/CTL setup is in flight
+ * @panic_primary_writing : number of primary planes on this CRTC whose SSPP
+ *                          registers are being written by atomic_update
+ * @panic_kickoff_active : dpu_crtc_commit_kickoff() is issuing CTL flushes
  * @panic_kickoff_ok  : kickoff issued and not yet completed or failed
  * @panic_staged_seq  : primary plane panic_seq programmed in the current/last commit
  * @panic_latched_seq : primary plane panic_seq confirmed latched by wait_flush
@@ -185,6 +189,8 @@ struct dpu_crtc {
 	bool panic_commit_busy;
 	u64 panic_staged_commit_seq;
 	u64 panic_completed_seq;
+	unsigned int panic_primary_writing;
+	bool panic_kickoff_active;
 	bool panic_kickoff_ok;
 	u64 panic_staged_seq;
 	u64 panic_latched_seq;
@@ -229,6 +235,9 @@ struct dpu_crtc {
  * @crc_source    : CRC source
  * @panic_commit_seq : set by prepare_fb() for a commit that changes a plane
  *                      of this CRTC, see dpu_crtc::panic_completed_seq
+ * @panic_alias_pending : set by atomic check for a commit that may change
+ *                      what another plane reads of the primary's SSPPs or
+ *                      buffers
  * @crc_frame_skip_count: Number of frames skipped before getting CRC
  */
 struct dpu_crtc_state {
@@ -253,6 +262,7 @@ struct dpu_crtc_state {
 	int crc_frame_skip_count;
 
 	u64 panic_commit_seq;
+	bool panic_alias_pending;
 };
 
 #define to_dpu_crtc_state(x) \
