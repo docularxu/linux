@@ -511,11 +511,100 @@ static void _dpu_crtc_blend_setup_mixer(struct drm_crtc *crtc,
 	_dpu_crtc_program_lm_output_roi(crtc);
 }
 
+/*
+ * Publish the blend stages the panic path programs to unstage every plane but
+ * the primary ones, so that overlays do not cover the panic screen. Only the
+ * CTL-based staging (CTL_LAYER) is handled; mixers staged through the LM are
+ * left alone. @stage_cfg is built by _dpu_crtc_blend_setup_mixer() from the
+ * plane states that atomic_begin() of this commit sees, the same ones used
+ * here.
+ */
+static void dpu_crtc_panic_update_stage_cfg(struct drm_crtc *crtc,
+					    struct drm_atomic_commit *state,
+					    const struct dpu_hw_stage_cfg *stage_cfg)
+{
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+	struct dpu_crtc_state *cstate =
+		to_dpu_crtc_state(drm_atomic_get_new_crtc_state(state, crtc));
+	struct dpu_hw_stage_cfg cfg[STAGES_PER_PLANE];
+	struct dpu_sw_pipe keep[2 * PIPES_PER_PLANE];
+	DECLARE_BITMAP(active_fetch, SSPP_MAX);
+	unsigned int num_keep = 0, i, j, st, k;
+	bool ok, has_others = false;
+	struct drm_plane *plane;
+	unsigned long flags;
+
+	ok = cstate->num_mixers && cstate->num_mixers <= CRTC_DUAL_MIXERS;
+	for (i = 0; ok && i < cstate->num_mixers; i++)
+		ok = cstate->mixers[i].lm_ctl->ops.setup_blendstage &&
+		     !cstate->mixers[i].hw_lm->ops.setup_blendstage;
+
+	drm_for_each_plane_mask(plane, crtc->dev, cstate->base.plane_mask) {
+		const struct drm_plane_state *plane_state =
+			__drm_atomic_get_current_plane_state(state, plane);
+		const struct dpu_plane_state *pstate;
+
+		if (plane->type != DRM_PLANE_TYPE_PRIMARY || !plane_state->visible)
+			continue;
+
+		pstate = to_dpu_plane_state(plane_state);
+		for (i = 0; i < PIPES_PER_PLANE; i++) {
+			if (!pstate->pipe[i].sspp)
+				continue;
+			if (num_keep == ARRAY_SIZE(keep)) {
+				ok = false;
+				break;
+			}
+			keep[num_keep++] = pstate->pipe[i];
+		}
+	}
+
+	bitmap_zero(active_fetch, SSPP_MAX);
+	for (j = 0; j < num_keep; j++)
+		set_bit(keep[j].sspp->idx, active_fetch);
+
+	memcpy(cfg, stage_cfg, sizeof(cfg));
+	for (i = 0; i < STAGES_PER_PLANE; i++) {
+		for (st = 0; st < DPU_STAGE_MAX; st++) {
+			for (k = 0; k < PIPES_PER_STAGE; k++) {
+				bool primary = false;
+
+				if (cfg[i].stage[st][k] == SSPP_NONE)
+					continue;
+
+				for (j = 0; j < num_keep; j++)
+					if (keep[j].sspp->idx == cfg[i].stage[st][k] &&
+					    keep[j].multirect_index ==
+					    cfg[i].multirect_index[st][k])
+						primary = true;
+
+				if (!primary) {
+					cfg[i].stage[st][k] = SSPP_NONE;
+					cfg[i].multirect_index[st][k] = DPU_SSPP_RECT_SOLO;
+					has_others = true;
+				}
+			}
+		}
+	}
+
+	raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
+	/* with only the primary staged, the linear panic path stays MMIO-free */
+	dpu_crtc->panic_unstage_ok = ok && num_keep && has_others;
+	bitmap_copy(dpu_crtc->panic_active_fetch, active_fetch, SSPP_MAX);
+	dpu_crtc->panic_num_mixers = ok ? cstate->num_mixers : 0;
+	for (i = 0; i < dpu_crtc->panic_num_mixers; i++)
+		dpu_crtc->panic_lms[i] = cstate->mixers[i].hw_lm->idx;
+	memcpy(dpu_crtc->panic_stage_cfg, cfg, sizeof(cfg));
+	raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
+}
+
 /**
  * _dpu_crtc_blend_setup - configure crtc mixers
  * @crtc: Pointer to drm crtc structure
+ * @state: Atomic commit being applied
  */
-static void _dpu_crtc_blend_setup(struct drm_crtc *crtc)
+static void _dpu_crtc_blend_setup(struct drm_crtc *crtc,
+				  struct drm_atomic_commit *state)
 {
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
@@ -579,6 +668,9 @@ static void _dpu_crtc_blend_setup(struct drm_crtc *crtc)
 			lm->ops.setup_blendstage(lm, mixer[i].hw_lm->idx,
 				&stage_cfg[i / PIPES_PER_STAGE]);
 	}
+
+	if (IS_ENABLED(CONFIG_DRM_PANIC))
+		dpu_crtc_panic_update_stage_cfg(crtc, state, stage_cfg);
 }
 
 /**
@@ -1135,7 +1227,23 @@ static void dpu_crtc_atomic_begin(struct drm_crtc *crtc,
 	if (unlikely(!cstate->num_mixers))
 		return;
 
-	_dpu_crtc_blend_setup(crtc);
+	/*
+	 * The blend setup clears and rewrites CTL_LAYER*, CTL_FETCH_PIPE_ACTIVE
+	 * and the LM blend registers. Keep the panic unstaging out meanwhile.
+	 */
+	if (IS_ENABLED(CONFIG_DRM_PANIC)) {
+		raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
+		dpu_crtc->panic_blend_writing++;
+		raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
+	}
+
+	_dpu_crtc_blend_setup(crtc, state);
+
+	if (IS_ENABLED(CONFIG_DRM_PANIC)) {
+		raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
+		dpu_crtc->panic_blend_writing--;
+		raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
+	}
 
 	_dpu_crtc_setup_cp_blocks(crtc);
 
@@ -1546,6 +1654,7 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 	WRITE_ONCE(dpu_crtc->enabled, false);
 	WRITE_ONCE(dpu_crtc->panic_num_ctls, 0);
 	dpu_crtc->panic_pm_ok = false;
+	dpu_crtc->panic_unstage_ok = false;
 	dpu_crtc->panic_commit_busy = false;
 	WRITE_ONCE(dpu_crtc->panic_completed_seq,
 		   to_dpu_crtc_state(drm_atomic_get_new_crtc_state(state, crtc))->panic_commit_seq);

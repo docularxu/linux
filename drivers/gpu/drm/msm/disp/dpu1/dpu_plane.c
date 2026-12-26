@@ -718,8 +718,9 @@ static bool dpu_plane_crtc_has_video_encoder(const struct drm_plane_state *new_s
 }
 
 /*
- * Whether @new_state programs the SSPPs exactly as @old_state did, so that
- * hardware which latched @old_state is also showing @new_state.
+ * Whether @new_state programs the SSPPs, and the plane's blend stage, exactly
+ * as @old_state did, so that hardware which latched @old_state is also
+ * showing @new_state.
  */
 static bool dpu_plane_panic_state_equal(const struct drm_plane_state *old_state,
 					const struct drm_plane_state *new_state)
@@ -734,6 +735,10 @@ static bool dpu_plane_panic_state_equal(const struct drm_plane_state *old_state,
 	    old_state->rotation != new_state->rotation ||
 	    !drm_rect_equals(&old_state->src, &new_state->src) ||
 	    !drm_rect_equals(&old_state->dst, &new_state->dst) ||
+	    old_state->normalized_zpos != new_state->normalized_zpos ||
+	    old_state->alpha != new_state->alpha ||
+	    old_state->pixel_blend_mode != new_state->pixel_blend_mode ||
+	    old_pstate->stage != new_pstate->stage ||
 	    old_pstate->needs_dirtyfb != new_pstate->needs_dirtyfb)
 		return false;
 
@@ -2210,6 +2215,34 @@ static int dpu_plane_get_scanout_buffer(struct drm_plane *plane,
 	return 0;
 }
 
+/*
+ * Leave only the primary planes staged on the CRTC's mixers, so that overlays
+ * do not cover the panic screen. The stage configuration was precomputed by
+ * the last atomic_begin(); only the mixer and CTL flush bits it needs are
+ * returned, and the caller flushes them.
+ */
+static u32 dpu_plane_panic_unstage(struct dpu_crtc *dpu_crtc)
+{
+	struct dpu_hw_ctl *ctl = dpu_crtc->panic_ctls[0];
+	u32 flush_mask = 0;
+	unsigned int i;
+
+	if (!dpu_crtc->panic_unstage_now)
+		return 0;
+
+	for (i = 0; i < dpu_crtc->panic_num_mixers; i++) {
+		ctl->ops.setup_blendstage(ctl, dpu_crtc->panic_lms[i],
+					  &dpu_crtc->panic_stage_cfg[i / PIPES_PER_STAGE]);
+		flush_mask |= dpu_hw_ctl_get_mixer_flush_bits(dpu_crtc->panic_lms[i]);
+	}
+
+	/* stop the unstaged SSPPs from fetching as well (DPU 7.x and later) */
+	if (ctl->ops.set_active_fetch_pipes)
+		ctl->ops.set_active_fetch_pipes(ctl, dpu_crtc->panic_active_fetch);
+
+	return flush_mask;
+}
+
 static void dpu_plane_panic_flush(struct drm_plane *plane)
 {
 	struct drm_plane_state *plane_state = plane->state;
@@ -2220,6 +2253,7 @@ static void dpu_plane_panic_flush(struct drm_plane *plane)
 	struct dpu_hw_fmt_layout linear_layout = {};
 	enum dpu_sspp sspps[PIPES_PER_PLANE];
 	unsigned int i, num_sspps = 0;
+	u32 flush_mask;
 	u32 iova;
 
 	/*
@@ -2233,12 +2267,18 @@ static void dpu_plane_panic_flush(struct drm_plane *plane)
 	 * panic_lock section as the checks in dpu_plane_display_panic_screen().
 	 */
 	fb = plane_state->fb;
-	if (fb->modifier != DRM_FORMAT_MOD_QCOM_COMPRESSED)
+	dpu_crtc = to_dpu_crtc(plane_state->crtc);
+	if (fb->modifier != DRM_FORMAT_MOD_QCOM_COMPRESSED) {
+		/* only set while the caller holds panic_lock */
+		if (dpu_crtc->panic_unstage_now)
+			dpu_hw_ctl_panic_flush(dpu_crtc->panic_ctls[0],
+					       dpu_plane_panic_unstage(dpu_crtc));
 		return;
+	}
 
 	pstate = to_dpu_plane_state(plane_state);
 	iova = msm_framebuffer_iova(fb, 0);
-	dpu_crtc = to_dpu_crtc(plane_state->crtc);
+
 	lockdep_assert_held(&dpu_crtc->panic_lock);
 
 	linear_layout.width = fb->width;
@@ -2268,9 +2308,11 @@ static void dpu_plane_panic_flush(struct drm_plane *plane)
 		sspps[num_sspps++] = pipe->sspp->idx;
 	}
 
-	if (num_sspps)
-		dpu_hw_ctl_panic_flush_sspps(dpu_crtc->panic_ctls[0],
-					     sspps, num_sspps);
+	flush_mask = dpu_plane_panic_unstage(dpu_crtc);
+	for (i = 0; i < num_sspps; i++)
+		flush_mask |= dpu_hw_ctl_get_sspp_flush_bit(sspps[i]);
+
+	dpu_hw_ctl_panic_flush(dpu_crtc->panic_ctls[0], flush_mask);
 }
 
 #ifdef CONFIG_DRM_PANIC
@@ -2324,6 +2366,18 @@ static u32 dpu_plane_panic_sspp_mask(const struct dpu_plane_state *pstate)
 	return mask;
 }
 
+/* CTL_FLUSH bits of the CTL and of every mixer the unstaging reprograms */
+static u32 dpu_plane_panic_mixer_mask(const struct dpu_crtc *dpu_crtc)
+{
+	u32 mask = 0;
+	unsigned int i;
+
+	for (i = 0; i < dpu_crtc->panic_num_mixers; i++)
+		mask |= dpu_hw_ctl_get_mixer_flush_bits(dpu_crtc->panic_lms[i]);
+
+	return mask;
+}
+
 static int dpu_plane_display_panic_screen(struct drm_plane *plane,
 					  const char *description,
 					  enum drm_panic_type panic_type,
@@ -2332,47 +2386,64 @@ static int dpu_plane_display_panic_screen(struct drm_plane *plane,
 {
 	struct drm_plane_state *plane_state = plane->state;
 	struct dpu_plane_state *pstate;
-	unsigned int budget_us = DPU_PLANE_PANIC_FLUSH_WAIT_US;
 	struct dpu_crtc *dpu_crtc;
+	unsigned int budget_us = DPU_PLANE_PANIC_FLUSH_WAIT_US;
 	unsigned long flags;
+	bool ubwc, settled;
 	int ret;
 
 	if (!plane_state || !plane_state->fb || !plane_state->crtc ||
 	    !plane_state->visible)
 		return -ENODEV;
 
-	if (plane_state->fb->modifier != DRM_FORMAT_MOD_QCOM_COMPRESSED)
-		return drm_plane_helper_display_panic_screen(plane, description,
-							     panic_type,
-							     fg_color, bg_color,
-							     qr_version);
-
 	pstate = to_dpu_plane_state(plane_state);
 	dpu_crtc = to_dpu_crtc(plane_state->crtc);
+	ubwc = plane_state->fb->modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED;
 
 	/*
 	 * Acquire panic_lock before drawing into a UBWC buffer so conversion
 	 * cannot be abandoned after overwriting compressed payload, and verify
 	 * this plane state is already latched in hardware with no commit in
 	 * flight (preventing stale hardware crop/pipe state from reading out
-	 * of bounds).
+	 * of bounds). A linear buffer is drawn in any case; the same checks
+	 * only decide whether the other planes may be unstaged.
 	 */
-	if (!raw_spin_trylock_irqsave(&dpu_crtc->panic_lock, flags))
-		return -EBUSY;
+	if (!raw_spin_trylock_irqsave(&dpu_crtc->panic_lock, flags)) {
+		if (ubwc)
+			return -EBUSY;
 
-	if (!dpu_crtc->enabled || !dpu_crtc->panic_pm_ok ||
-	    dpu_crtc->panic_commit_busy || dpu_crtc->panic_num_ctls != 1 ||
-	    !pstate->panic_seq ||
-	    dpu_crtc->panic_latched_seq != pstate->panic_seq ||
-	    dpu_crtc->panic_primary_writing ||
-	    dpu_crtc->panic_kickoff_active ||
-	    dpu_plane_panic_flush_pending(dpu_crtc,
-					  dpu_plane_panic_sspp_mask(pstate),
-					  &budget_us)) {
+		return drm_plane_helper_display_panic_screen(plane, description,
+							     panic_type, fg_color,
+							     bg_color, qr_version);
+	}
+
+	settled = dpu_crtc->enabled && dpu_crtc->panic_pm_ok &&
+		  !dpu_crtc->panic_commit_busy && dpu_crtc->panic_num_ctls == 1 &&
+		  pstate->panic_seq &&
+		  dpu_crtc->panic_latched_seq == pstate->panic_seq &&
+		  !dpu_crtc->panic_primary_writing &&
+		  !dpu_crtc->panic_kickoff_active;
+
+	if (ubwc && (!settled ||
+		     dpu_plane_panic_flush_pending(dpu_crtc,
+						   dpu_plane_panic_sspp_mask(pstate),
+						   &budget_us))) {
 		ret = -EBUSY;
 		goto unlock;
 	}
 
+	/*
+	 * Unstaging rewrites CTL_LAYER* and CTL_FETCH_PIPE_ACTIVE, whose stage
+	 * fields are split across registers. Only do it with no blend setup
+	 * in progress and no mixer or CTL flush armed, so that the new values
+	 * latch only through the flush panic_flush() issues. Otherwise just
+	 * draw.
+	 */
+	dpu_crtc->panic_unstage_now = settled && dpu_crtc->panic_unstage_ok &&
+				      !dpu_crtc->panic_blend_writing &&
+				      !dpu_plane_panic_flush_pending(dpu_crtc,
+						dpu_plane_panic_mixer_mask(dpu_crtc),
+						&budget_us);
 	ret = drm_plane_helper_display_panic_screen(plane, description,
 						    panic_type, fg_color,
 						    bg_color, qr_version);
@@ -2380,20 +2451,23 @@ static int dpu_plane_display_panic_screen(struct drm_plane *plane,
 	/*
 	 * Keep panic_lock until the flush panic_flush() issued has latched.
 	 * Otherwise a normal commit, which waits for panic_lock before it
-	 * writes the primary SSPP, could start rewriting it while that flush
-	 * is still pending, and a vblank would latch a mix of both. Nothing
-	 * else runs in a real panic, except on a CPU that failed to stop; it
-	 * also matters for the debugfs trigger.
+	 * writes the primary SSPP or the blend stages, could start rewriting
+	 * them while that flush is still pending, and a vblank would latch a
+	 * mix of both. Nothing else runs in a real panic; this matters for
+	 * the debugfs trigger and for CPUs that failed to stop.
 	 * If it has not latched after 100 ms, the lock is dropped anyway and
 	 * a following commit can still race with it.
 	 */
-	if (!ret) {
+	if (!ret && (ubwc || dpu_crtc->panic_unstage_now)) {
 		/* a budget of its own: more than two frames even at 24 Hz */
 		budget_us = DPU_PLANE_PANIC_POST_WAIT_US;
 		dpu_plane_panic_flush_pending(dpu_crtc,
-					      dpu_plane_panic_sspp_mask(pstate),
+					      (ubwc ? dpu_plane_panic_sspp_mask(pstate) : 0) |
+					      (dpu_crtc->panic_unstage_now ?
+					       dpu_plane_panic_mixer_mask(dpu_crtc) : 0),
 					      &budget_us);
 	}
+	dpu_crtc->panic_unstage_now = false;
 
 unlock:
 	raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
