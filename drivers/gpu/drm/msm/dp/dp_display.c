@@ -983,6 +983,7 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
 	struct msm_dp_display_private *priv;
 	u8 dpcd[DP_RECEIVER_CAP_SIZE];
 	struct drm_dp_desc desc;
+	bool was_plugged;
 	bool phy_deinit;
 	int ret;
 
@@ -991,6 +992,9 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
 	priv = container_of(dp, struct msm_dp_display_private, msm_dp_display);
 
 	guard(mutex)(&priv->plugged_lock);
+
+	was_plugged = priv->plugged;
+
 	ret = pm_runtime_resume_and_get(&dp->pdev->dev);
 	if (ret) {
 		DRM_ERROR("failed to pm_runtime_resume\n");
@@ -1005,21 +1009,18 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
 	DRM_DEBUG_DP("aux link status: %x\n", ret);
 	if (!priv->plugged && !ret) {
 		DRM_DEBUG_DP("aux not connected\n");
-		priv->plugged = false;
 		goto end;
 	}
 
 	ret = drm_dp_read_dpcd_caps(priv->aux, dpcd);
 	if (ret) {
 		DRM_DEBUG_DP("failed to read caps\n");
-		priv->plugged = false;
 		goto end;
 	}
 
 	ret = drm_dp_read_desc(priv->aux, &desc, drm_dp_is_branch(dpcd));
 	if (ret) {
 		DRM_DEBUG_DP("failed to read desc\n");
-		priv->plugged = false;
 		goto end;
 	}
 
@@ -1036,10 +1037,6 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
 	}
 
 end:
-	/*
-	 * If we detected the DPRX, leave the controller on so that it doesn't
-	 * lose the state.
-	 */
 	if (!priv->plugged) {
 		/* the sink has to be read again once it is back */
 		priv->sink_handled = false;
@@ -1048,9 +1045,17 @@ end:
 			msm_dp_aux_enable_xfers(priv->aux, false);
 			msm_dp_display_host_phy_exit(priv);
 		}
-
-		pm_runtime_put_sync(&dp->pdev->dev);
 	}
+
+	/*
+	 * If this call transitioned the controller from unplugged to plugged,
+	 * hand the runtime PM reference to priv->plugged so the controller
+	 * stays powered until unplug. Otherwise drop the temporary reference
+	 * taken above; if a previously plugged sink disappeared, the following
+	 * hpd_notify() unplug path tears down the plugged state.
+	 */
+	if (was_plugged || !priv->plugged)
+		pm_runtime_put_sync(&dp->pdev->dev);
 
 	return status;
 }
