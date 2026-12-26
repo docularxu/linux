@@ -98,6 +98,7 @@ struct dpu_kms {
 	 * when disabled.
 	 */
 	atomic_t bandwidth_ref;
+	atomic64_t panic_state_seq;
 	struct icc_path *path[2];
 	u32 num_paths;
 };

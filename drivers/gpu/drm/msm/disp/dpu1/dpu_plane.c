@@ -8,6 +8,7 @@
 #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
 
 #include <linux/debugfs.h>
+#include <linux/delay.h>
 #include <linux/dma-buf.h>
 
 #include <drm/drm_atomic.h>
@@ -249,21 +250,29 @@ static int _dpu_plane_calc_fill_level(struct drm_plane *plane,
 }
 
 /**
- * _dpu_plane_set_qos_lut - set QoS LUT of the given plane
+ * dpu_plane_calc_qos_lut - compute QoS LUT configuration for a pipe
  * @plane:		Pointer to drm plane
  * @pipe:		Pointer to software pipe
  * @fmt:		Pointer to source buffer format
  * @pipe_cfg:		Pointer to pipe configuration
+ * @is_rt_pipe:		Whether the pipe feeds a real-time CRTC
+ * @cfg:		Output QoS configuration
+ * @out_total_fl:	Optional output for computed fill level
+ * @out_lut_usage:	Optional output for selected LUT usage mode
  */
-static void _dpu_plane_set_qos_lut(struct drm_plane *plane,
-		struct dpu_sw_pipe *pipe,
-		const struct msm_format *fmt, struct dpu_sw_pipe_cfg *pipe_cfg)
+static void dpu_plane_calc_qos_lut(struct drm_plane *plane,
+				   struct dpu_sw_pipe *pipe,
+				   const struct msm_format *fmt,
+				   struct dpu_sw_pipe_cfg *pipe_cfg,
+				   bool is_rt_pipe,
+				   struct dpu_hw_qos_cfg *cfg,
+				   u32 *out_total_fl,
+				   u32 *out_lut_usage)
 {
 	struct dpu_plane *pdpu = to_dpu_plane(plane);
-	struct dpu_hw_qos_cfg cfg;
 	u32 total_fl, lut_usage;
 
-	if (!pdpu->is_rt_pipe) {
+	if (!is_rt_pipe) {
 		lut_usage = DPU_QOS_LUT_USAGE_NRT;
 	} else {
 		if (fmt && MSM_FORMAT_IS_LINEAR(fmt))
@@ -273,15 +282,40 @@ static void _dpu_plane_set_qos_lut(struct drm_plane *plane,
 	}
 
 	total_fl = _dpu_plane_calc_fill_level(plane, pipe, lut_usage, fmt,
-				drm_rect_width(&pipe_cfg->src_rect));
+					      drm_rect_width(&pipe_cfg->src_rect));
 
-	cfg.creq_lut = _dpu_hw_get_qos_lut(&pdpu->catalog->perf->qos_lut_tbl[lut_usage], total_fl);
-	cfg.danger_lut = pdpu->catalog->perf->danger_lut_tbl[lut_usage];
-	cfg.safe_lut = pdpu->catalog->perf->safe_lut_tbl[lut_usage];
+	cfg->creq_lut = _dpu_hw_get_qos_lut(&pdpu->catalog->perf->qos_lut_tbl[lut_usage], total_fl);
+	cfg->danger_lut = pdpu->catalog->perf->danger_lut_tbl[lut_usage];
+	cfg->safe_lut = pdpu->catalog->perf->safe_lut_tbl[lut_usage];
 
-	cfg.danger_safe_en = pipe->sspp->idx != SSPP_CURSOR0 &&
-			     pipe->sspp->idx != SSPP_CURSOR1 &&
-			     pdpu->is_rt_pipe;
+	cfg->danger_safe_en = pipe->sspp->idx != SSPP_CURSOR0 &&
+			      pipe->sspp->idx != SSPP_CURSOR1 &&
+			      is_rt_pipe;
+
+	if (out_total_fl)
+		*out_total_fl = total_fl;
+	if (out_lut_usage)
+		*out_lut_usage = lut_usage;
+}
+
+/**
+ * _dpu_plane_set_qos_lut - set QoS LUT of the given plane
+ * @plane:		Pointer to drm plane
+ * @pipe:		Pointer to software pipe
+ * @fmt:		Pointer to source buffer format
+ * @pipe_cfg:		Pointer to pipe configuration
+ */
+static void _dpu_plane_set_qos_lut(struct drm_plane *plane,
+				   struct dpu_sw_pipe *pipe,
+				   const struct msm_format *fmt,
+				   struct dpu_sw_pipe_cfg *pipe_cfg)
+{
+	struct dpu_plane *pdpu = to_dpu_plane(plane);
+	struct dpu_hw_qos_cfg cfg;
+	u32 total_fl, lut_usage;
+
+	dpu_plane_calc_qos_lut(plane, pipe, fmt, pipe_cfg, pdpu->is_rt_pipe,
+			       &cfg, &total_fl, &lut_usage);
 
 	DPU_DEBUG_PLANE(pdpu, "pnum:%d ds:%d is_rt:%d\n",
 		pdpu->pipe - SSPP_VIG0,
@@ -646,6 +680,25 @@ static void _dpu_plane_color_fill(struct dpu_plane *pdpu,
 	}
 }
 
+static bool dpu_plane_has_panic_pipes(const struct dpu_plane_state *pstate)
+{
+	unsigned int i, active = 0;
+
+	for (i = 0; i < PIPES_PER_PLANE; i++) {
+		const struct dpu_sw_pipe *pipe = &pstate->pipe[i];
+
+		if (!drm_rect_width(&pstate->pipe_cfg[i].src_rect))
+			continue;
+
+		if (!pipe->sspp || !dpu_hw_ctl_get_sspp_flush_bit(pipe->sspp->idx))
+			return false;
+
+		active++;
+	}
+
+	return active > 0;
+}
+
 static bool dpu_plane_crtc_has_video_encoder(const struct drm_plane_state *new_state)
 {
 	struct drm_crtc_state *crtc_state;
@@ -667,8 +720,10 @@ static bool dpu_plane_crtc_has_video_encoder(const struct drm_plane_state *new_s
 static void dpu_plane_prepare_panic_vaddr(struct drm_plane *plane,
 					  struct drm_plane_state *new_state)
 {
+	struct dpu_kms *dpu_kms = _dpu_plane_get_kms(plane);
 	struct dpu_plane_state *pstate = to_dpu_plane_state(new_state);
 	struct drm_framebuffer *fb = new_state->fb;
+	const struct msm_format *linear_fmt = NULL;
 	struct drm_gem_object *obj;
 	void *vaddr;
 
@@ -680,10 +735,22 @@ static void dpu_plane_prepare_panic_vaddr(struct drm_plane *plane,
 	    !dpu_plane_crtc_has_video_encoder(new_state))
 		return;
 
-	if (fb->modifier != DRM_FORMAT_MOD_LINEAR ||
-	    fb->format->num_planes != 1 || fb->format->is_yuv ||
+	if (fb->format->num_planes != 1 || fb->format->is_yuv ||
 	    !fb->format->cpp[0])
 		return;
+
+	if (fb->modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED) {
+		if (!pstate->layout.plane_size[2] ||
+		    !dpu_plane_has_panic_pipes(pstate))
+			return;
+
+		linear_fmt = mdp_get_format(&dpu_kms->base, fb->format->format,
+					    DRM_FORMAT_MOD_LINEAR);
+		if (!linear_fmt)
+			return;
+	} else if (fb->modifier != DRM_FORMAT_MOD_LINEAR) {
+		return;
+	}
 
 	obj = fb->obj[0];
 	if (drm_gem_is_imported(obj) ||
@@ -697,8 +764,26 @@ static void dpu_plane_prepare_panic_vaddr(struct drm_plane *plane,
 	 * is non-fatal: normal display continues without panic output.
 	 */
 	vaddr = msm_gem_get_vaddr(obj);
-	if (!IS_ERR(vaddr))
+	if (!IS_ERR(vaddr)) {
+		unsigned int i;
+
+		if (linear_fmt) {
+			for (i = 0; i < PIPES_PER_PLANE; i++) {
+				if (!drm_rect_width(&pstate->pipe_cfg[i].src_rect))
+					continue;
+				dpu_plane_calc_qos_lut(plane, &pstate->pipe[i],
+						       linear_fmt,
+						       &pstate->pipe_cfg[i],
+						       true,
+						       &pstate->panic_qos_cfg[i],
+						       NULL, NULL);
+			}
+		}
+
 		pstate->panic_vaddr = vaddr;
+		pstate->panic_linear_fmt = linear_fmt;
+		pstate->panic_seq = atomic64_inc_return(&dpu_kms->panic_state_seq);
+	}
 }
 
 static void dpu_plane_cleanup_panic_vaddr(struct drm_plane_state *old_state)
@@ -708,7 +793,30 @@ static void dpu_plane_cleanup_panic_vaddr(struct drm_plane_state *old_state)
 	if (old_pstate->panic_vaddr) {
 		msm_gem_put_vaddr(old_state->fb->obj[0]);
 		old_pstate->panic_vaddr = NULL;
+		old_pstate->panic_linear_fmt = NULL;
+		old_pstate->panic_seq = 0;
 	}
+}
+
+/*
+ * Tag the new state of @crtc as a commit that changes what it scans out.
+ * Until the commit completes, the hardware may still fetch a buffer that the
+ * new software state no longer shows, see dpu_plane_panic_bo_shared(). A
+ * commit that is aborted before its state is swapped in leaves no trace.
+ */
+static void dpu_plane_panic_mark_commit(struct drm_plane *plane,
+					struct drm_plane_state *new_state,
+					struct drm_crtc *crtc)
+{
+	struct drm_crtc_state *crtc_state;
+
+	if (!IS_ENABLED(CONFIG_DRM_PANIC) || !crtc)
+		return;
+
+	crtc_state = drm_atomic_get_new_crtc_state(new_state->state, crtc);
+	if (crtc_state)
+		to_dpu_crtc_state(crtc_state)->panic_commit_seq =
+			atomic64_inc_return(&_dpu_plane_get_kms(plane)->panic_state_seq);
 }
 
 static int dpu_plane_prepare_fb(struct drm_plane *plane,
@@ -718,6 +826,10 @@ static int dpu_plane_prepare_fb(struct drm_plane *plane,
 	struct dpu_plane *pdpu = to_dpu_plane(plane);
 	struct dpu_plane_state *pstate = to_dpu_plane_state(new_state);
 	int ret;
+
+	dpu_plane_panic_mark_commit(plane, new_state, new_state->crtc);
+	dpu_plane_panic_mark_commit(plane, new_state,
+				    drm_atomic_get_old_plane_state(new_state->state, plane)->crtc);
 
 	if (!new_state->fb)
 		return 0;
@@ -1744,6 +1856,9 @@ dpu_plane_duplicate_state(struct drm_plane *plane)
 
 	pstate->pending = false;
 	pstate->panic_vaddr = NULL;
+	pstate->panic_linear_fmt = NULL;
+	pstate->panic_seq = 0;
+	memset(pstate->panic_qos_cfg, 0, sizeof(pstate->panic_qos_cfg));
 
 	__drm_atomic_helper_plane_duplicate_state(plane, &pstate->base);
 
@@ -1867,6 +1982,51 @@ static bool dpu_plane_format_mod_supported(struct drm_plane *plane,
 	return false;
 }
 
+/*
+ * The UBWC panic path draws linear pixels over the compressed bitstream.
+ * Another plane that scans out the same buffer would still decode it as UBWC
+ * and show garbage, so leave such a buffer alone. Reading the other planes'
+ * state is safe here: the drm_panic core holds the device's panic lock, which
+ * the plane state swap takes too. crtc->state is swapped before that lock is
+ * taken, so it is read once with READ_ONCE().
+ *
+ * The software state can be ahead of the hardware: another active CRTC whose
+ * current commit has not completed may still fetch a buffer that its new state
+ * no longer shows. Treat any such CRTC as possibly sharing the buffer,
+ * including one that its new state turns off but that is not disabled yet.
+ * Commits on the plane's own CRTC are covered by its latched-state checks.
+ */
+static bool dpu_plane_panic_bo_shared(struct drm_plane *plane,
+				      const struct drm_gem_object *obj)
+{
+	struct drm_plane *other;
+	struct drm_crtc *crtc;
+	unsigned int i;
+
+	drm_for_each_crtc(crtc, plane->dev) {
+		const struct drm_crtc_state *crtc_state = READ_ONCE(crtc->state);
+
+		if (crtc != plane->state->crtc && crtc_state &&
+		    (crtc_state->active || READ_ONCE(to_dpu_crtc(crtc)->enabled)) &&
+		    READ_ONCE(to_dpu_crtc(crtc)->panic_completed_seq) !=
+		    to_dpu_crtc_state(crtc_state)->panic_commit_seq)
+			return true;
+	}
+
+	drm_for_each_plane(other, plane->dev) {
+		const struct drm_plane_state *state = other->state;
+
+		if (other == plane || !state || !state->visible || !state->fb)
+			continue;
+
+		for (i = 0; i < ARRAY_SIZE(state->fb->obj); i++)
+			if (state->fb->obj[i] == obj)
+				return true;
+	}
+
+	return false;
+}
+
 static int dpu_plane_get_scanout_buffer(struct drm_plane *plane,
 					struct drm_scanout_buffer *sb)
 {
@@ -1876,7 +2036,7 @@ static int dpu_plane_get_scanout_buffer(struct drm_plane *plane,
 	struct drm_framebuffer *fb;
 	struct drm_rect src;
 	unsigned int width, height;
-	u64 offset, span;
+	u64 base_offset, offset, span;
 
 	if (!plane_state || !plane_state->fb || !plane_state->crtc ||
 	    !plane_state->visible)
@@ -1893,6 +2053,21 @@ static int dpu_plane_get_scanout_buffer(struct drm_plane *plane,
 
 	fb = plane_state->fb;
 
+	base_offset = fb->offsets[0];
+	if (fb->modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED) {
+		u32 iova = msm_framebuffer_iova(fb, 0);
+
+		if (!iova || (u64)iova + pstate->layout.plane_size[2] > U32_MAX ||
+		    dpu_plane_panic_bo_shared(plane, fb->obj[0]))
+			return -EOPNOTSUPP;
+
+		/*
+		 * Draw linear pixels into the UBWC bitstream region so metadata
+		 * stays intact until panic_flush() switches SSPP to linear.
+		 */
+		base_offset += pstate->layout.plane_size[2];
+	}
+
 	drm_rect_fp_to_int(&src, &plane_state->src);
 	if (src.x1 < 0 || src.y1 < 0 || src.x2 <= src.x1 || src.y2 <= src.y1 ||
 	    src.x2 > fb->width || src.y2 > fb->height)
@@ -1901,7 +2076,7 @@ static int dpu_plane_get_scanout_buffer(struct drm_plane *plane,
 	width = drm_rect_width(&src);
 	height = drm_rect_height(&src);
 
-	offset = (u64)fb->offsets[0] +
+	offset = base_offset +
 		 (u64)src.y1 * fb->pitches[0] +
 		 (u64)src.x1 * fb->format->cpp[0];
 	span = (u64)(height - 1) * fb->pitches[0] +
@@ -1920,12 +2095,178 @@ static int dpu_plane_get_scanout_buffer(struct drm_plane *plane,
 
 static void dpu_plane_panic_flush(struct drm_plane *plane)
 {
+	struct drm_plane_state *plane_state = plane->state;
+	struct dpu_plane *pdpu = to_dpu_plane(plane);
+	struct dpu_plane_state *pstate;
+	struct dpu_crtc *dpu_crtc;
+	struct drm_framebuffer *fb;
+	struct dpu_hw_fmt_layout linear_layout = {};
+	enum dpu_sspp sspps[PIPES_PER_PLANE];
+	unsigned int i, num_sspps = 0;
+	u32 iova;
+
 	/*
-	 * Ensure write-combining CPU writes to the linear scanout buffer are
-	 * drained to DRAM so continuous video-mode DPU scanout observes them.
+	 * Ensure write-combining CPU writes to the scanout buffer are drained
+	 * to DRAM so continuous video-mode DPU scanout observes them.
 	 */
 	wmb();
+
+	/*
+	 * Only called after get_scanout_buffer() succeeded, under the same
+	 * panic_lock section as the checks in dpu_plane_display_panic_screen().
+	 */
+	fb = plane_state->fb;
+	if (fb->modifier != DRM_FORMAT_MOD_QCOM_COMPRESSED)
+		return;
+
+	pstate = to_dpu_plane_state(plane_state);
+	iova = msm_framebuffer_iova(fb, 0);
+	dpu_crtc = to_dpu_crtc(plane_state->crtc);
+	lockdep_assert_held(&dpu_crtc->panic_lock);
+
+	linear_layout.width = fb->width;
+	linear_layout.height = fb->height;
+	linear_layout.num_planes = 1;
+	linear_layout.plane_addr[0] = iova + pstate->layout.plane_size[2];
+	linear_layout.plane_pitch[0] = fb->pitches[0];
+
+	for (i = 0; i < PIPES_PER_PLANE; i++) {
+		struct dpu_sw_pipe *pipe = &pstate->pipe[i];
+
+		if (!drm_rect_width(&pstate->pipe_cfg[i].src_rect))
+			continue;
+
+		pipe->sspp->ops.setup_sourceaddress(pipe, &linear_layout);
+		pipe->sspp->ops.setup_format(pipe, pstate->panic_linear_fmt, 0);
+		if (pipe->sspp->ops.setup_cdp) {
+			const struct dpu_perf_cfg *perf = pdpu->catalog->perf;
+
+			pipe->sspp->ops.setup_cdp(pipe, pstate->panic_linear_fmt,
+						  perf->cdp_cfg[DPU_PERF_CDP_USAGE_RT].rd_enable);
+		}
+		if (pipe->sspp->ops.setup_qos_lut)
+			pipe->sspp->ops.setup_qos_lut(pipe->sspp,
+						      &pstate->panic_qos_cfg[i]);
+
+		sspps[num_sspps++] = pipe->sspp->idx;
+	}
+
+	if (num_sspps)
+		dpu_hw_ctl_panic_flush_sspps(dpu_crtc->panic_ctls[0],
+					     sspps, num_sspps);
 }
+
+#ifdef CONFIG_DRM_PANIC
+/*
+ * panic_flush() only arms the SSPP flush; the hardware latches it at the next
+ * vblank on its own. Poll for it with a bounded budget of 100 ms, more than two
+ * frames at 24 Hz.
+ */
+#define DPU_PLANE_PANIC_FLUSH_POLL_US	100
+#define DPU_PLANE_PANIC_POST_WAIT_US	100000
+
+static bool dpu_plane_panic_flush_pending(struct dpu_crtc *dpu_crtc, u32 mask,
+					  unsigned int *budget_us)
+{
+	struct dpu_hw_ctl *ctl = dpu_crtc->panic_ctls[0];
+
+	if (!mask)
+		return false;
+
+	for (;;) {
+		if (!(ctl->ops.get_flush_register(ctl) & mask))
+			return false;
+		if (*budget_us < DPU_PLANE_PANIC_FLUSH_POLL_US)
+			return true;
+		udelay(DPU_PLANE_PANIC_FLUSH_POLL_US);
+		*budget_us -= DPU_PLANE_PANIC_FLUSH_POLL_US;
+	}
+}
+
+/* CTL_FLUSH bits of the plane's active SSPPs */
+static u32 dpu_plane_panic_sspp_mask(const struct dpu_plane_state *pstate)
+{
+	u32 mask = 0;
+	unsigned int i;
+
+	for (i = 0; i < PIPES_PER_PLANE; i++) {
+		if (!drm_rect_width(&pstate->pipe_cfg[i].src_rect) ||
+		    !pstate->pipe[i].sspp)
+			continue;
+		mask |= dpu_hw_ctl_get_sspp_flush_bit(pstate->pipe[i].sspp->idx);
+	}
+
+	return mask;
+}
+
+static int dpu_plane_display_panic_screen(struct drm_plane *plane,
+					  const char *description,
+					  enum drm_panic_type panic_type,
+					  u32 fg_color, u32 bg_color,
+					  unsigned int qr_version)
+{
+	struct drm_plane_state *plane_state = plane->state;
+	struct dpu_plane_state *pstate;
+	unsigned int budget_us = DPU_PLANE_PANIC_POST_WAIT_US;
+	struct dpu_crtc *dpu_crtc;
+	unsigned long flags;
+	int ret;
+
+	if (!plane_state || !plane_state->fb || !plane_state->crtc ||
+	    !plane_state->visible)
+		return -ENODEV;
+
+	if (plane_state->fb->modifier != DRM_FORMAT_MOD_QCOM_COMPRESSED)
+		return drm_plane_helper_display_panic_screen(plane, description,
+							     panic_type,
+							     fg_color, bg_color,
+							     qr_version);
+
+	pstate = to_dpu_plane_state(plane_state);
+	dpu_crtc = to_dpu_crtc(plane_state->crtc);
+
+	/*
+	 * Acquire panic_lock before drawing into a UBWC buffer so conversion
+	 * cannot be abandoned after overwriting compressed payload, and verify
+	 * this plane state is already latched in hardware with no commit in
+	 * flight (preventing stale hardware crop/pipe state from reading out
+	 * of bounds).
+	 */
+	if (!raw_spin_trylock_irqsave(&dpu_crtc->panic_lock, flags))
+		return -EBUSY;
+
+	if (!dpu_crtc->enabled || !dpu_crtc->panic_pm_ok ||
+	    dpu_crtc->panic_commit_busy || dpu_crtc->panic_num_ctls != 1 ||
+	    !pstate->panic_seq ||
+	    dpu_crtc->panic_latched_seq != pstate->panic_seq) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+
+	ret = drm_plane_helper_display_panic_screen(plane, description,
+						    panic_type, fg_color,
+						    bg_color, qr_version);
+
+	/*
+	 * Keep panic_lock until the flush panic_flush() issued has latched.
+	 * Otherwise a normal commit, which waits for panic_lock before it
+	 * writes the primary SSPP, could start rewriting it while that flush
+	 * is still pending, and a vblank would latch a mix of both. Nothing
+	 * else runs in a real panic, except on a CPU that failed to stop; it
+	 * also matters for the debugfs trigger.
+	 * If it has not latched after 100 ms, the lock is dropped anyway and
+	 * a following commit can still race with it.
+	 */
+	if (!ret)
+		dpu_plane_panic_flush_pending(dpu_crtc,
+					      dpu_plane_panic_sspp_mask(pstate),
+					      &budget_us);
+
+unlock:
+	raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
+	return ret;
+}
+#endif
 
 static const struct drm_plane_funcs dpu_plane_funcs = {
 		.update_plane = drm_atomic_helper_update_plane,
@@ -1935,7 +2276,9 @@ static const struct drm_plane_funcs dpu_plane_funcs = {
 		.atomic_destroy_state = dpu_plane_destroy_state,
 		.atomic_print_state = dpu_plane_atomic_print_state,
 		.format_mod_supported = dpu_plane_format_mod_supported,
-		DRM_PANIC_PLANE_FUNCS,
+#ifdef CONFIG_DRM_PANIC
+		.display_panic_screen = dpu_plane_display_panic_screen,
+#endif
 };
 
 static const struct drm_plane_helper_funcs dpu_plane_helper_funcs = {

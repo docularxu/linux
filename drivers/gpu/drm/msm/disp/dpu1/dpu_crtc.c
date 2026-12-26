@@ -748,12 +748,51 @@ void dpu_crtc_frame_event_cb(struct drm_crtc *crtc, u32 event)
 }
 
 /**
+ * dpu_crtc_panic_invalidate_kickoff - clear pending panic latch eligibility
+ * @crtc: Pointer to drm crtc object
+ */
+void dpu_crtc_panic_invalidate_kickoff(struct drm_crtc *crtc)
+{
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+	unsigned long flags;
+
+	if (!IS_ENABLED(CONFIG_DRM_PANIC))
+		return;
+
+	raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
+	dpu_crtc->panic_kickoff_ok = false;
+	raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
+}
+
+/**
  * dpu_crtc_complete_commit - callback signalling completion of current commit
  * @crtc: Pointer to drm crtc object
  */
 void dpu_crtc_complete_commit(struct drm_crtc *crtc)
 {
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+	unsigned long flags;
+
 	trace_dpu_crtc_complete_commit(DRMID(crtc));
+	if (IS_ENABLED(CONFIG_DRM_PANIC)) {
+		raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
+		/*
+		 * Only a commit that latched retires what the hardware fetched
+		 * before it; after a failed one the CRTC stays pending for
+		 * dpu_plane_panic_bo_shared() until a later commit latches.
+		 */
+		if (dpu_crtc->enabled && dpu_crtc->panic_pm_ok &&
+		    dpu_crtc->panic_kickoff_ok) {
+			dpu_crtc->panic_latched_seq = dpu_crtc->panic_staged_seq;
+			WRITE_ONCE(dpu_crtc->panic_completed_seq,
+				   dpu_crtc->panic_staged_commit_seq);
+		} else {
+			dpu_crtc->panic_latched_seq = 0;
+		}
+		dpu_crtc->panic_kickoff_ok = false;
+		dpu_crtc->panic_commit_busy = false;
+		raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
+	}
 	dpu_core_perf_crtc_update(crtc, 0);
 	_dpu_crtc_complete_flip(crtc);
 }
@@ -901,13 +940,22 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
 static void dpu_crtc_atomic_begin(struct drm_crtc *crtc,
 		struct drm_atomic_commit *state)
 {
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
 	struct drm_encoder *encoder;
+	unsigned long flags;
 
 	if (!crtc->state->enable) {
 		DRM_DEBUG_ATOMIC("crtc%d -> enable %d, skip atomic_begin\n",
 				crtc->base.id, crtc->state->enable);
 		return;
+	}
+
+	if (IS_ENABLED(CONFIG_DRM_PANIC)) {
+		raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
+		dpu_crtc->panic_commit_busy = true;
+		dpu_crtc->panic_kickoff_ok = false;
+		raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
 	}
 
 	DRM_DEBUG_ATOMIC("crtc%d\n", crtc->base.id);
@@ -937,6 +985,29 @@ static void dpu_crtc_atomic_begin(struct drm_crtc *crtc,
 	 * This is safe because no pp_done will happen before SW trigger
 	 * in command mode.
 	 */
+}
+
+static void dpu_crtc_update_panic_ctls_locked(struct dpu_crtc *dpu_crtc,
+					      const struct dpu_crtc_state *cstate)
+{
+	unsigned int i, j, num_ctls = 0;
+
+	for (i = 0; i < cstate->num_mixers; i++) {
+		struct dpu_hw_ctl *ctl = cstate->mixers[i].lm_ctl;
+		bool dup = false;
+
+		for (j = 0; j < num_ctls; j++) {
+			if (dpu_crtc->panic_ctls[j] == ctl) {
+				dup = true;
+				break;
+			}
+		}
+
+		if (!dup)
+			dpu_crtc->panic_ctls[num_ctls++] = ctl;
+	}
+
+	WRITE_ONCE(dpu_crtc->panic_num_ctls, num_ctls);
 }
 
 static void dpu_crtc_atomic_flush(struct drm_crtc *crtc,
@@ -993,6 +1064,40 @@ static void dpu_crtc_atomic_flush(struct drm_crtc *crtc,
 		if (dpu_crtc->smmu_state.transition_error)
 			dpu_plane_set_error(plane, true);
 		dpu_plane_flush(plane);
+	}
+
+	if (IS_ENABLED(CONFIG_DRM_PANIC)) {
+		struct drm_crtc_state *new_state =
+			drm_atomic_get_new_crtc_state(state, crtc);
+		unsigned int num_primaries = 0;
+		u64 staged_seq = 0;
+
+		/*
+		 * Everything is taken from this commit's own state: an
+		 * asynchronous commit can complete after the next one is swapped
+		 * in. A plane of this CRTC that is not in the commit can only be
+		 * swapped out by a commit that takes the CRTC too, and that waits
+		 * for this commit's hw_done, which comes after atomic_flush().
+		 */
+		drm_for_each_plane_mask(plane, crtc->dev, new_state->plane_mask) {
+			const struct drm_plane_state *pstate =
+				__drm_atomic_get_current_plane_state(state, plane);
+
+			if (plane->type == DRM_PLANE_TYPE_PRIMARY && pstate->visible)
+				staged_seq = (++num_primaries == 1) ?
+					to_dpu_plane_state(pstate)->panic_seq : 0;
+		}
+
+		raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
+		if (dpu_crtc->enabled && dpu_crtc->panic_pm_ok)
+			dpu_crtc_update_panic_ctls_locked(dpu_crtc,
+							  to_dpu_crtc_state(new_state));
+		dpu_crtc->panic_staged_seq = staged_seq;
+		dpu_crtc->panic_staged_commit_seq =
+			to_dpu_crtc_state(new_state)->panic_commit_seq;
+		if (!staged_seq)
+			dpu_crtc->panic_latched_seq = 0;
+		raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
 	}
 
 	/* Kickoff will be scheduled by outer layer */
@@ -1101,6 +1206,7 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
 	struct dpu_kms *dpu_kms = _dpu_crtc_get_kms(crtc);
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
+	unsigned long flags;
 
 	/*
 	 * If no mixers has been allocated in dpu_crtc_atomic_check(),
@@ -1144,6 +1250,12 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 	}
 
 	dpu_crtc->play_count++;
+
+	if (IS_ENABLED(CONFIG_DRM_PANIC)) {
+		raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
+		dpu_crtc->panic_kickoff_ok = true;
+		raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
+	}
 
 	reinit_completion(&dpu_crtc->frame_done_comp);
 
@@ -1251,7 +1363,17 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 				atomic_read(&dpu_crtc->frame_pending));
 
 	trace_dpu_crtc_disable(DRMID(crtc), false, dpu_crtc);
-	dpu_crtc->enabled = false;
+	raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
+	WRITE_ONCE(dpu_crtc->enabled, false);
+	WRITE_ONCE(dpu_crtc->panic_num_ctls, 0);
+	dpu_crtc->panic_pm_ok = false;
+	dpu_crtc->panic_commit_busy = false;
+	WRITE_ONCE(dpu_crtc->panic_completed_seq,
+		   to_dpu_crtc_state(drm_atomic_get_new_crtc_state(state, crtc))->panic_commit_seq);
+	dpu_crtc->panic_kickoff_ok = false;
+	dpu_crtc->panic_staged_seq = 0;
+	dpu_crtc->panic_latched_seq = 0;
+	raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
 
 	if (atomic_read(&dpu_crtc->frame_pending)) {
 		trace_dpu_crtc_disable_frame_pending(DRMID(crtc),
@@ -1283,11 +1405,14 @@ static void dpu_crtc_enable(struct drm_crtc *crtc,
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
 	struct drm_encoder *encoder;
 	bool request_bandwidth = false;
-	struct drm_crtc_state *old_crtc_state;
+	struct drm_crtc_state *old_crtc_state, *new_crtc_state;
+	unsigned long flags;
+	int ret;
 
 	old_crtc_state = drm_atomic_get_old_crtc_state(state, crtc);
+	new_crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
 
-	pm_runtime_get_sync(crtc->dev->dev);
+	ret = pm_runtime_get_sync(crtc->dev->dev);
 
 	DRM_DEBUG_KMS("crtc%d\n", crtc->base.id);
 
@@ -1304,7 +1429,15 @@ static void dpu_crtc_enable(struct drm_crtc *crtc,
 		atomic_inc(&_dpu_crtc_get_kms(crtc)->bandwidth_ref);
 
 	trace_dpu_crtc_enable(DRMID(crtc), true, dpu_crtc);
-	dpu_crtc->enabled = true;
+	raw_spin_lock_irqsave(&dpu_crtc->panic_lock, flags);
+	dpu_crtc->panic_pm_ok = (ret >= 0);
+	if (dpu_crtc->panic_pm_ok)
+		dpu_crtc_update_panic_ctls_locked(dpu_crtc,
+						  to_dpu_crtc_state(new_crtc_state));
+	else
+		WRITE_ONCE(dpu_crtc->panic_num_ctls, 0);
+	WRITE_ONCE(dpu_crtc->enabled, true);
+	raw_spin_unlock_irqrestore(&dpu_crtc->panic_lock, flags);
 
 	if (!old_crtc_state->self_refresh_active) {
 		drm_for_each_encoder_mask(encoder, crtc->dev, crtc->state->encoder_mask)
@@ -1922,6 +2055,7 @@ struct drm_crtc *dpu_crtc_init(struct drm_device *dev, struct drm_plane *plane,
 	crtc->dev = dev;
 
 	spin_lock_init(&dpu_crtc->spin_lock);
+	raw_spin_lock_init(&dpu_crtc->panic_lock);
 	atomic_set(&dpu_crtc->frame_pending, 0);
 
 	init_completion(&dpu_crtc->frame_done_comp);

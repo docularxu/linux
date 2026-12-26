@@ -152,6 +152,19 @@ struct dpu_crtc_frame_event {
  * @phandle: Pointer to power handler
  * @cur_perf      : current performance committed to clock/bandwidth driver
  * @crc_source    : CRC source
+ * @panic_lock    : raw spinlock serializing panic MMIO flush against CRTC enable/disable
+ *                  and atomic commit transitions
+ * @panic_num_ctls: number of active CTLs available for panic SSPP flush
+ * @panic_ctls    : active CTL pointers for panic SSPP flush
+ * @panic_pm_ok   : true when runtime PM resume succeeded in dpu_crtc_enable
+ * @panic_staged_commit_seq : panic_commit_seq of the last commit that
+ *                      atomic_flush() programmed
+ * @panic_completed_seq : panic_commit_seq of the last commit on this CRTC that
+ *                      completed
+ * @panic_commit_busy : true while an atomic commit is programming/flushing hardware
+ * @panic_kickoff_ok  : kickoff issued and not yet completed or failed
+ * @panic_staged_seq  : primary plane panic_seq programmed in the current/last commit
+ * @panic_latched_seq : primary plane panic_seq confirmed latched by wait_flush
  */
 struct dpu_crtc {
 	struct drm_crtc base;
@@ -164,6 +177,17 @@ struct dpu_crtc {
 	u64 play_count;
 	ktime_t vblank_cb_time;
 	bool enabled;
+
+	raw_spinlock_t panic_lock;
+	u32 panic_num_ctls;
+	struct dpu_hw_ctl *panic_ctls[CRTC_DUAL_MIXERS];
+	bool panic_pm_ok;
+	bool panic_commit_busy;
+	u64 panic_staged_commit_seq;
+	u64 panic_completed_seq;
+	bool panic_kickoff_ok;
+	u64 panic_staged_seq;
+	u64 panic_latched_seq;
 
 	struct list_head feature_list;
 	struct list_head active_list;
@@ -203,6 +227,8 @@ struct dpu_crtc {
  * @num_ctls      : Number of ctl paths in use
  * @hw_ctls       : List of active ctl paths
  * @crc_source    : CRC source
+ * @panic_commit_seq : set by prepare_fb() for a commit that changes a plane
+ *                      of this CRTC, see dpu_crtc::panic_completed_seq
  * @crc_frame_skip_count: Number of frames skipped before getting CRC
  */
 struct dpu_crtc_state {
@@ -225,6 +251,8 @@ struct dpu_crtc_state {
 
 	enum dpu_crtc_crc_source crc_source;
 	int crc_frame_skip_count;
+
+	u64 panic_commit_seq;
 };
 
 #define to_dpu_crtc_state(x) \
@@ -247,6 +275,8 @@ int dpu_crtc_vblank(struct drm_crtc *crtc, bool en);
 void dpu_crtc_vblank_callback(struct drm_crtc *crtc);
 
 void dpu_crtc_commit_kickoff(struct drm_crtc *crtc);
+
+void dpu_crtc_panic_invalidate_kickoff(struct drm_crtc *crtc);
 
 void dpu_crtc_complete_commit(struct drm_crtc *crtc);
 
